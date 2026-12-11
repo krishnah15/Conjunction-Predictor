@@ -28,3 +28,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: long-running validation tests (run with: pytest -m slow)"]
+addopts = ["-m", "not slow"]

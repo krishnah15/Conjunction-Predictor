@@ -186,3 +186,17 @@ Running log of environment facts and any differences between the spec (`skill.md
   - **Observation for Phase 9:** refinement takes 89% of the run time, and 99.2% of refined candidates end up beyond the threshold. Most are pairs in dense Starlink shells, which the apogee/perigee filter cannot separate because their altitude ranges overlap. Speeding this up is Phase 9's job. Any change that drops candidates before refinement is an algorithm change and must be discussed first (spec rule 8).
 - **Renamed `n_refine_failed` to `n_refine_discarded`**, because `refine_pair` returns `None` both for propagation failures and for a TCA outside the window. The two causes are not counted separately.
 - CLI output redirected to a file is buffered by Python, so the summary only appears at the end of the run.
+
+## Phase 7: validation (recorded 2026-12-11)
+
+- **Slow marker:** `slow` is registered in `pyproject.toml`, and `addopts = ["-m", "not slow"]` makes a plain `pytest -q` skip slow tests (105 regular tests, about 4 s). `pytest -q -m slow` runs them, because a later `-m` overrides the one in `addopts` (verified).
+- **7a (complete):** `tests/test_equivalence.py` on `tests/fixtures/debris_300.csv` (300 real debris objects, 2 h, 30 km threshold). The fast pipeline at 10 s and the oracle at 1 s agree on all 28 events, with 100% recall in both directions. Step sizes of 5, 10, 20 and 30 s all give the identical set. With an undersized radius (`V_MAX` 2, `PAD` 0) 13 events are missed, so the test can fail. Details are in `docs/VALIDATION.md`.
+- **7b (complete; results in `docs/VALIDATION.md`):** `src/conjunction/socrates.py` fetches, caches and parses SOCRATES Plus `table-socrates.php` reports and classifies each event. It has offline tests in `tests/test_socrates.py` and `tests/fixtures/socrates_sample.html`, a 4 KB excerpt of a real report page.
+  - **No raw CSV link:** the format docs mention one, but no link to it could be found. The documented HTML query interface is used instead.
+  - **Parser bug found and fixed:** the run-information box at the top of the page also uses `<tr align=center>`. Parsing is now restricted to the conjunction table.
+  - **The top 999 by minimum range are all docked pairs** (5 m or less, near-zero speed), so they are useless for comparing crossing conjunctions. Ordering by relative speed is the planned query.
+- **CelesTrak reset the connection** on 2026-12-11 around 13:20 UTC (`ConnectionResetError 10054`) after about 8 page requests in roughly 15 minutes while exploring SOCRATES. That is most likely rate limiting. No further requests were made. `python -m conjunction.socrates` has `--max-age-hours`, so the comparison can run entirely from the cache (`--max-age-hours 1000`).
+- **Spec test wording "found-set is a superset":** this applies to Phase 4. Phase 7 requires exact equality in both directions, which holds.
+- **7b result:** after waiting one hour (user-approved), exactly one more request was made: `ORDER=RELSPEED&MAX=999`. It succeeded. `python -m conjunction.socrates` now defaults to `--order RELSPEED`.
+  - **Window** 2026-12-12 00:00 UTC + 24 h: 148 SOCRATES events, 26 of them comparable. 17 were found within 5 km, 7 were the same encounter at 5.7 to 12.5 km, and 2 were not found; for those 2, an independent 0.1 s scan gives 73.7 km and 118 km with our element sets.
+  - **Explanation:** 25 of the 29 objects involved have newer element sets in our snapshot. Matched TCAs agree within 7.7 s and relative speeds within 0.0006 km/s.
