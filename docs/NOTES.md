@@ -81,3 +81,48 @@ Running log of environment facts and any differences between the spec (`skill.md
 - `active`: 16,961 objects, 0 invalid entries of 169,610.
 - All five groups: 19,643 objects, 0 invalid entries of 196,430.
 - With fresh element sets, no object returned an SGP4 error at the current time. The invalid-entry path (error codes, NaN and inf values set to NaN and excluded) is covered by synthetic tests in `tests/test_propagate.py`.
+
+## Phase 3: brute-force oracle (recorded 2026-12-11)
+
+**Status: scanning logic complete. Refinement is a PLACEHOLDER until Phase 5.** Per the spec, Phases 3 and 5 are committed together.
+
+- `src/conjunction/refine.py` currently contains:
+  - the shared interface: `StateFn`, `RefinedState`, `RefineFn`;
+  - the SGP4-backed state provider `satrec_state_fn`;
+  - a placeholder `refine_pair` that evaluates the pair at `t_center_s` only (no minimization).
+
+  Phase 5 replaces the body of `refine_pair` with spec Section 5.5 and adds the RTN frame and `Encounter`.
+- **Refinement signature:** `refine_pair(state_fn, i, j, t_center_s, horizon_s, step_s)`. The spec's `refine_pair(sat_i, sat_j, grid, ...)` together with the "accepts a `state_fn`" requirement is satisfied by passing a `StateFn` (wrapping `Satrec.sgp4` via `satrec_state_fn`) plus the two global indices. The same function serves synthetic tests and real data.
+- **`brute_force_events` returns `list[RefinedState]`** for now. Conversion to `Encounter` (which needs catalog names and NORAD IDs) and deduplication are wired in Phase 5.
+- **Local-minimum semantics match spec Section 5.4:**
+  - neighbors before the first and after the last step count as +inf;
+  - a pair with an invalid object at a step has distance +inf at that step;
+  - `pdist` returns NaN for such pairs, which `pair_distances` converts to +inf.
+- **`pdist` condensed order** was verified to equal `np.triu_indices(N, 1)` order (so `i < j` always holds).
+- **Refinement horizon:** the oracle passes `grid.last_offset_s` (time of the last sample) as `horizon_s`. Phase 5 will finalize the horizon handling for both pipelines identically.
+- **Fixture smoke check (measured):** 40 objects, 600 s at a 1 s step. At a 500 km threshold there are 11 events (placeholder refinement); at 200 km there are none.
+
+## Phase 4: KD-tree screening (recorded 2026-12-11)
+
+**API confirmed by introspection (scipy 1.17.1):** `cKDTree.query_pairs(r, p=2.0, eps=0.0, output_type='set')`. With `output_type="ndarray"` it returns an `int64` array of shape `(M, 2)` with `i < j` (documented and checked). An empty or single-point tree returns shape `(0, 2)`.
+
+**Implementation, as specified (no algorithm change)**
+- `ScreenParams.screening_radius_km` is the spec 5.2 formula, computed as `pair_bound_km(v_max_kms)` so the two formulas cannot drift apart. Defaults: d = 5 km, step 10 s, giving R = 5 + 20*5 + 0.5*0.02*25 + 2 = 107.25 km.
+- `candidates_at_step` builds the KD-tree from valid rows only, so NaN never enters it. It maps local indices back to global ones (valid indices are increasing, so `i < j` is preserved). It then applies the pair-specific bound and the co-orbit speed filter, and sorts by `(i, j)` for determinism.
+- `screen_block` uses `key = i*N + j` (int64), sorts by `(key, k)`, and compares each row with its shifted neighbors; a neighbor counts only if it has the same key and `k` differs by exactly 1, otherwise it is +inf. Only steps in `[own_lo, own_hi)` are reported. It computes candidates only for owned steps plus one neighbor on each side.
+
+**Additions beyond the spec**
+- `block_ranges(n_steps, own_steps)` and `BlockRange`: the halo-block iterator (one halo step per side, none beyond the global start or end). Phase 6 will use it in the pipeline; it is defined here so the chunk-invariance tests exercise exactly the production block layout.
+- `ScreenParams` validates its inputs (`threshold_km > 0`, `step_s > 0`, `min_rel_speed_kms >= 0`).
+
+**Tests (`tests/test_screening.py`, synthetic straight-line motion)**
+- **Spec head-on scenario:** TCA exactly midway between samples, for steps of 1, 10 and 30 s, with miss = d - 0.01 km. The event is found, and the reported step is within one step of TCA (the refinement window).
+- **Superset property, random:** 300 isolated pairs per step size (5, 10, 20, 30 s), with random miss distances, relative speeds from 0.06 to 19.5 km/s, and half the TCAs exactly midway between samples. Every true event is reported within one step of its TCA.
+- **Co-orbit filter:** a pair 1 km apart moving at 0.001 km/s relative speed is excluded by default and included with `min_rel_speed_kms=0`.
+- **NaN rows:** no crash, and no candidate involving an object at its invalid steps.
+- **Chunk invariance:** a busy random scene plus events exactly at steps 6 and 7 (the edges of a 7-step block). Results are identical for block sizes 7, 50 and all steps, and each boundary event is found exactly once.
+- **Invariants:** `i < j` (no self-pairs), no duplicate `(i, j, k)` rows, and `k` always inside the owned range.
+
+**Mutation checks (to confirm the tests can fail)**
+- Removing the `|v_rel| * h` term from the pair bound fails 9 tests: the head-on and random tests miss events.
+- Removing the halo steps fails the chunk-invariance test. The first version of that test missed this bug: its boundary pairs were fast, so they were candidates at a single step only, and a missing halo could not create a spurious minimum. The boundary pairs were changed to 1 km/s, and the test now asserts that they are candidates on both sides of the minimum, a precondition for detecting halo bugs.
