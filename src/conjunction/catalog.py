@@ -160,6 +160,17 @@ def load_catalog(paths: Iterable[Path]) -> pd.DataFrame:
     return df
 
 
+def satrec_from_omm(fields: dict[str, str]) -> Satrec | None:
+    """One Satrec from a raw OMM record, or None if initialization fails or sets an error."""
+    sat = Satrec()
+    try:
+        omm.initialize(sat, fields)
+    except (ValueError, KeyError, TypeError) as exc:
+        logger.debug("Init failed for %s: %s", fields.get("NORAD_CAT_ID"), exc)
+        return None
+    return sat if sat.error == 0 else None
+
+
 def build_satrecs(df: pd.DataFrame) -> tuple[pd.DataFrame, list[Satrec]]:
     """Build one Satrec per catalog row from its raw OMM fields.
 
@@ -170,15 +181,9 @@ def build_satrecs(df: pd.DataFrame) -> tuple[pd.DataFrame, list[Satrec]]:
     satrecs: list[Satrec] = []
     keep: list[bool] = []
     for fields in df[OMM_FIELDS_COL]:
-        sat = Satrec()
-        try:
-            omm.initialize(sat, fields)
-            ok = sat.error == 0
-        except (ValueError, KeyError, TypeError) as exc:
-            logger.debug("Init failed for %s: %s", fields.get("NORAD_CAT_ID"), exc)
-            ok = False
-        keep.append(ok)
-        if ok:
+        sat = satrec_from_omm(fields)
+        keep.append(sat is not None)
+        if sat is not None:
             satrecs.append(sat)
 
     n_dropped = len(keep) - len(satrecs)

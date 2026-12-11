@@ -210,3 +210,30 @@ Running log of environment facts and any differences between the spec (`skill.md
 - **Deviation:** the spec allows the caveat in "the CSV header comment (or docs)". I put it in the docs, the CLI help and the run output instead of a `#` comment line in the CSV, so the CSV stays readable by plain CSV readers (Phase 10 plots read it).
 - **New file:** `docs/ALGORITHM.md`, which starts with the Pc section. Phase 11 completes it.
 - **Measured run** (debris_300 fixture, 24 h from 2026-12-11T06:00Z, 5 km, `--pc` defaults): 11 events. Pc ranges from 2.67e-05 (miss 1.119 km) to 3.29e-09 (miss 4.388 km) over the top 10. Total time 4.47 s.
+
+## Phase 9: performance (recorded 2026-12-12)
+
+All measurements are in `docs/BENCHMARKS.md`, with raw output under `outputs/bench/` (gitignored).
+
+- **Benchmark harness:** `benchmarks/bench.py`, subcommands `ladder`, `steps`, `workers`, `apcheck` and `profile`. It reads cached CSVs only.
+- **Baseline** (Phase 8 code, full catalog of 19,643 objects, 1 h, 10 s): 108.5 s; refinement was 96.4 s (89%).
+- **Step sweep before optimizing:** 5 s was fastest (64 s), and every step size gave the same 1,702 events.
+- **Apogee/perigee filter:** formula as in the spec, vectorized on KD-tree pairs.
+  - **Deviation:** `apcheck` measured 32 objects leaving their mean band by more than `AP_PAD_KM = 30` within 24 h (worst: 274 km below the mean perigee, a decaying FENGYUN 1C fragment). Each object's band is now widened per block to its sampled radii (`filters.widen_with_sampled_radii`), so the filter cannot drop their conjunctions.
+  - **Measured effect:** on its own, 5% faster. Combined with the pre-check below, no measurable gain. It stays enabled because the spec includes it and it is safe; `ap_filter=False` turns it off.
+- **Multiprocessing:** `ProcessPoolExecutor` with `spawn`. The workers are initialized once with the raw OMM dicts (`catalog.satrec_from_omm`; `Satrec` is never pickled).
+  - Each block is propagated, screened, pre-checked and refined inside the worker; deduplication and sorting happen in the parent.
+  - The memory budget is split across workers. By default each worker gets about 4 blocks.
+  - Full catalog, 6 h: 98.6 s with 1 worker vs 42.8 s with 6 (2.3×). Events are identical for every worker count, and the CSV is byte-identical between 1 and 2 workers through both `conjunction.exe` and `python -m conjunction.cli`.
+  - The first `--workers 2` run through `conjunction.exe` took 62 s of wall time for 8.2 s of internal time. Three later runs did not reproduce this (12.3 to 12.4 s). The cause is unknown; this is recorded as observed.
+- **Profile-driven optimization** (an addition to spec 5.5; the user was told in the Phase 9 summary): the linear-motion window bound (`screening.linear_prefilter_mask`, derivation in `docs/ALGORITHM.md`).
+  - Refinement can only produce events that the window could contain. The bound uses only the spec's `A_REL_MAX`.
+  - It removes 96.8% of candidates before refinement, and the full catalog over 1 h takes 16.5 s instead of 111 s. Events are identical with it on and off (tests, plus the 24 h full-catalog run).
+- **Default step changed from 10 s to 20 s** (CLI `--step`), because it was fastest after optimization: 13.9 s vs 16.5 s over 1 h, 86.0 s vs 98.3 s over 6 h. The `ScreenParams` API has no default step, and `socrates.compare` keeps its own 10 s.
+- **API changes:**
+  - `run_screening(..., workers, pc_params, ap_filter=True, linear_prefilter=True)`.
+  - New fields in `RunStats`: `workers`, `n_ap_filtered_pair_steps`, `n_linear_prefiltered`. Stage times are summed over blocks and workers; `t_total_s` is wall time.
+  - `ScreenParams.ap_pad_km = 30`.
+  - `--workers` is validated to be >= 1.
+- **Regression tests:** `tests/test_performance_regression.py` checks that events are identical for workers 1 vs 2, AP filter on/off, pre-check on/off, everything off, and block sizes 1, 2, 64 and 5000. It also checks that the pre-check never rejects a reachable miss (5,000 random accelerated motions). `tests/test_ap_filter.py` covers the formulas and widening.
+- **Not done:** numba (the profile no longer has a single hot spot).

@@ -57,6 +57,13 @@ def _positive_float(text: str) -> float:
     return value
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {text}")
+    return value
+
+
 def _non_negative_float(text: str) -> float:
     value = float(text)
     if value < 0:
@@ -88,7 +95,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="window start, ISO 8601 (e.g. 2026-12-12T00:00:00Z); default: now (UTC, whole second)",
     )
     run.add_argument("--hours", type=_positive_float, default=24.0, help="window length in hours")
-    run.add_argument("--step", type=_positive_float, default=10.0, help="time step in seconds")
+    run.add_argument(
+        "--step", type=_positive_float, default=20.0,
+        help="time step in seconds (20 s was fastest in docs/BENCHMARKS.md; events do not depend on it)",
+    )
     run.add_argument("--threshold", type=_positive_float, default=5.0, help="miss distance threshold, km")
     run.add_argument(
         "--min-rel-speed", type=_non_negative_float, default=0.05,
@@ -113,7 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pc: assumed combined hard-body radius, metres (default: %(default)g)",
     )
     run.add_argument("--out", type=Path, default=Path("outputs/events.csv"), help="events CSV path")
-    run.add_argument("--workers", type=int, default=1, help="worker processes (Phase 9)")
+    run.add_argument(
+        "--workers", type=_positive_int, default=1,
+        help="worker processes over time blocks; results are identical for any count "
+        "(timings in docs/BENCHMARKS.md)",
+    )
     run.add_argument("--block-steps", type=int, default=None, help=argparse.SUPPRESS)
     return parser
 

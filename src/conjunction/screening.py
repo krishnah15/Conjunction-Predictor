@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 
+from conjunction.filters import AP_PAD_KM, ap_compatible
+
 #: Row layout of screening output: global object indices (i < j), block-local
 #: step index, and sampled distance in km.
 MINIMA_DTYPE = np.dtype(
@@ -30,6 +32,7 @@ class ScreenParams:
         a_rel_max_kms2: Upper bound on relative acceleration, km/s^2.
         pad_km: Safety margin, km.
         min_rel_speed_kms: Co-orbit filter; pairs slower than this are dropped (0 disables).
+        ap_pad_km: Margin of the apogee/perigee pair filter, km.
     """
 
     threshold_km: float
@@ -38,6 +41,7 @@ class ScreenParams:
     a_rel_max_kms2: float = 0.02
     pad_km: float = 2.0
     min_rel_speed_kms: float = 0.05
+    ap_pad_km: float = AP_PAD_KM
 
     def __post_init__(self) -> None:
         if not self.threshold_km > 0:
@@ -46,6 +50,8 @@ class ScreenParams:
             raise ValueError(f"step_s must be > 0, got {self.step_s}")
         if self.min_rel_speed_kms < 0:
             raise ValueError("min_rel_speed_kms must be >= 0")
+        if self.ap_pad_km < 0:
+            raise ValueError("ap_pad_km must be >= 0")
 
     @property
     def h_s(self) -> float:
@@ -80,6 +86,8 @@ def candidates_at_step(
     valid_k: np.ndarray,
     params: ScreenParams,
     slow_keys: list[np.ndarray] | None = None,
+    ap_radii: tuple[np.ndarray, np.ndarray] | None = None,
+    ap_rejected: list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Candidate pairs at one step (spec Section 5.3).
 
@@ -91,11 +99,16 @@ def candidates_at_step(
         slow_keys: If given, receives an int64 array of pair keys ``i * N + j``
             for pairs inside their bound but removed by the co-orbit speed
             filter, so callers can report them instead of dropping them silently.
+        ap_radii: Optional ``(perigee_km, apogee_km)`` per object (global
+            index). If given, KD-tree pairs whose radial shells are more than
+            ``threshold_km + ap_pad_km`` apart are dropped (``filters.ap_compatible``).
+        ap_rejected: If given, receives the number of pairs the AP filter dropped.
 
     Returns:
         ``(i, j, dist_km, vrel_kms)`` with global indices ``i < j``, sorted by
-        ``(i, j)``, keeping only pairs within their pair-specific bound and at
-        or above the co-orbit relative-speed limit.
+        ``(i, j)``, keeping only pairs that pass the AP filter (if enabled),
+        lie within their pair-specific bound and are at or above the
+        co-orbit relative-speed limit.
     """
     idx = np.flatnonzero(valid_k)
     if idx.size < 2:
@@ -109,6 +122,13 @@ def candidates_at_step(
     # idx is increasing and local i < j, so global i < j as well.
     gi = idx[local[:, 0]]
     gj = idx[local[:, 1]]
+    if ap_radii is not None:
+        ok = ap_compatible(
+            gi, gj, ap_radii[0], ap_radii[1], params.threshold_km, params.ap_pad_km
+        )
+        if ap_rejected is not None:
+            ap_rejected.append(int(ok.size - np.count_nonzero(ok)))
+        gi, gj = gi[ok], gj[ok]
     dist_km = np.linalg.norm(pos_k[gj] - pos_k[gi], axis=1)
     vrel_kms = np.linalg.norm(vel_k[gj] - vel_k[gi], axis=1)
 
@@ -132,6 +152,8 @@ def screen_block(
     own_lo: int,
     own_hi: int,
     slow_keys: list[np.ndarray] | None = None,
+    ap_radii: tuple[np.ndarray, np.ndarray] | None = None,
+    ap_rejected: list[int] | None = None,
 ) -> np.ndarray:
     """Sampled local minima at the block's owned steps (spec Section 5.4).
 
@@ -147,6 +169,8 @@ def screen_block(
         own_lo, own_hi: Owned local steps ``[own_lo, own_hi)``.
         slow_keys: Optional collector for co-orbit-filtered pair keys at owned
             steps (see ``candidates_at_step``).
+        ap_radii: Optional per-object ``(perigee_km, apogee_km)`` for the AP filter.
+        ap_rejected: Optional collector of AP-filtered pair counts at owned steps.
 
     Returns:
         Structured array (``MINIMA_DTYPE``) of minima at owned steps, sorted by
@@ -164,7 +188,10 @@ def screen_block(
     for t in range(t_lo, t_hi):
         owned = own_lo <= t < own_hi
         ci, cj, cd, _ = candidates_at_step(
-            pos[:, t, :], vel[:, t, :], valid[:, t], params, slow_keys if owned else None
+            pos[:, t, :], vel[:, t, :], valid[:, t], params,
+            slow_keys=slow_keys if owned else None,
+            ap_radii=ap_radii,
+            ap_rejected=ap_rejected if owned else None,
         )
         parts_i.append(ci)
         parts_j.append(cj)
@@ -193,6 +220,47 @@ def screen_block(
     out = np.empty(int(is_min.sum()), dtype=MINIMA_DTYPE)
     out["i"], out["j"], out["k_local"], out["dist_km"] = i[is_min], j[is_min], k[is_min], d[is_min]
     return out
+
+
+def linear_prefilter_mask(
+    rho_km: np.ndarray,
+    vrel_kms: np.ndarray,
+    tau_lo_s: np.ndarray,
+    tau_hi_s: np.ndarray,
+    params: ScreenParams,
+) -> np.ndarray:
+    """Which candidates can still have a miss <= d inside their refinement window.
+
+    For a candidate at sample time t_k with relative position ``rho`` and
+    relative velocity ``v``, and any offset ``tau`` in the window
+    ``[tau_lo, tau_hi]`` (seconds, ``tau_lo <= 0 <= tau_hi``):
+
+        |rho(t_k + tau)| >= |rho + v*tau| - 0.5 * A_REL_MAX * tau^2
+
+    (Taylor expansion with the spec's relative-acceleration bound). The
+    minimum of ``|rho + v*tau|`` over the window is at the clipped linear
+    closest-approach time. If even that lower bound exceeds
+    ``d + PAD_KM``, no point of the window is within ``d``, so refinement
+    could only return ``miss > d`` and the candidate can be skipped without
+    changing the events.
+
+    Args:
+        rho_km, vrel_kms: Relative position and velocity (M, 3) at the sample.
+        tau_lo_s, tau_hi_s: Window bounds relative to the sample, (M,), seconds.
+        params: Screening parameters (threshold, A_REL_MAX, PAD).
+
+    Returns:
+        Boolean mask (M,): True = refine, False = provably no event in the window.
+    """
+    vv = np.einsum("ij,ij->i", vrel_kms, vrel_kms)
+    rv = np.einsum("ij,ij->i", rho_km, vrel_kms)
+    moving = vv > 0.0
+    tau = np.where(moving, -rv / np.where(moving, vv, 1.0), 0.0)
+    tau = np.clip(tau, tau_lo_s, tau_hi_s)
+    lin_min_km = np.linalg.norm(rho_km + vrel_kms * tau[:, None], axis=1)
+    tau_max = np.maximum(np.abs(tau_lo_s), np.abs(tau_hi_s))
+    lower_km = lin_min_km - 0.5 * params.a_rel_max_kms2 * tau_max**2
+    return lower_km <= params.threshold_km + params.pad_km
 
 
 @dataclass(frozen=True)

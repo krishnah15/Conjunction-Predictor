@@ -110,8 +110,8 @@ def test_rejects_mismatched_inputs(catalog, grid) -> None:
         run_screening(sats[:-1], df, grid, ScreenParams(THRESHOLD_KM, 10.0))
     with pytest.raises(ValueError):
         run_screening(sats, df, grid, ScreenParams(THRESHOLD_KM, 20.0))
-    with pytest.raises(NotImplementedError):
-        run_screening(sats, df, grid, ScreenParams(THRESHOLD_KM, 10.0), workers=2)
+    with pytest.raises(ValueError):
+        run_screening(sats, df, grid, ScreenParams(THRESHOLD_KM, 10.0), workers=0)
 
 
 # ------------------------------------------------------------------------ CLI

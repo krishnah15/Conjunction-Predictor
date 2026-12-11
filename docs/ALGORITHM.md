@@ -1,6 +1,6 @@
 # Algorithm notes
 
-This file holds the derivations behind the tool. Phase 11 completes it with the screening derivation (why sampling cannot miss an event), the constants, and why each choice is safe. The section below was added in Phase 8.
+This file holds the derivations behind the tool. Phase 11 completes it with the screening derivation (why sampling cannot miss an event), the constants, and why each choice is safe. The Pc section was added in Phase 8, and the two filter sections in Phase 9.
 
 ## Illustrative probability of collision (Pc)
 
@@ -46,3 +46,48 @@ The same encounter spans 25 orders of magnitude depending on an assumption. For 
 - this file.
 
 The events CSV carries no comment line, so it stays a plain CSV for pandas and the plots. Its `pc` column is blank unless `--pc` is given.
+
+## Refinement pre-check: linear-motion window bound (Phase 9)
+
+**What it does.** Refinement (spec 5.5) minimizes the distance over the window `[t_k - step, t_k + step]`, clipped to the horizon. It keeps the result only if `miss <= d`. The pre-check skips candidates for which that outcome is impossible.
+
+**Bound.** Let `rho` and `v` be the sampled relative position and velocity at `t_k`, and let `tau` be any offset in the window. By Taylor expansion, with the spec's relative-acceleration bound `A_REL_MAX`:
+
+```
+|rho(t_k + tau)| >= |rho + v*tau| - 0.5 * A_REL_MAX * tau^2
+                 >= min_window |rho + v*tau| - 0.5 * A_REL_MAX * tau_max^2
+```
+
+- `|rho + v*tau|^2` is a convex quadratic in `tau`, so its minimum over the window is at the linear closest-approach time `-(rho . v) / |v|^2`, clipped to the window.
+- If the right-hand side is greater than `d + PAD_KM`, then no instant of the window is within `d`. The bounded minimizer can only return a point of the window, so it would return `miss > d` and the candidate would be rejected anyway. The pre-check therefore cannot change the event set; it only avoids the work.
+
+**Code and tests**
+- Implemented in `screening.linear_prefilter_mask` and used in `pipeline._process_block`. It can be turned off with `run_screening(..., linear_prefilter=False)`.
+- `tests/test_performance_regression.py` checks the bound on 5,000 random accelerated relative motions: it never rejects one whose true window minimum is `<= d`.
+- The same file also checks that the events are identical with the pre-check on and off on real debris.
+
+**Effect.** On the full catalog it removes about 96% of the candidates before refinement. See `docs/BENCHMARKS.md`.
+
+This is an addition to spec Section 5.5, made because the Phase 9 profile showed refinement taking 89% of the run time. It relies only on the spec's own `A_REL_MAX` bound.
+
+## Apogee/perigee pair filter (Phase 9)
+
+**Spec rule.** From the OMM mean motion `n` (converted to rad/s) and eccentricity `e`:
+
+- `a = (mu / n^2)^(1/3)` with `mu = 398600.4418 km^3/s^2`;
+- `perigee = a(1 - e)` and `apogee = a(1 + e)`.
+
+A KD-tree pair is rejected if `perigee_j - apogee_i > d + AP_PAD_KM` or `perigee_i - apogee_j > d + AP_PAD_KM`, with `AP_PAD_KM = 30` (`filters.ap_compatible`, vectorized over the candidate pairs). Because a pair is rejected at every step or at none, removing it cannot create or move a local minimum of another pair.
+
+**Measured problem.** Mean elements do not bound the propagated radius for every object. Over 24 h of SGP4 (`bench.py apcheck`), 32 of 19,643 objects left their mean band by more than 30 km:
+- **Fast decay:** low objects (mean perigee 174 to 322 km) decaying under drag went up to 274 km below their mean perigee.
+- **Negative BSTAR:** objects climbed up to 36 km above their mean apogee.
+- **High eccentricity:** objects deviated by up to 119 km.
+
+With the spec's rule alone, conjunctions involving those objects could be filtered out.
+
+**Fix.** In every time block, each object's band is widened to the radii it was actually sampled at: `perigee_eff = min(perigee, min sampled r)` and `apogee_eff = max(apogee, max sampled r)` (`filters.widen_with_sampled_radii`).
+- Within a step, the true radius extreme is at a point where `dr/dt = 0`, and the nearest sample is at most `h` away. So the sampled extreme misses it by at most `0.5 * |r''|_max * h^2`. With `|r''| <= |accel| + v^2/r <= about 0.03 km/s^2`, that is about 0.4 km at a 10 s step and 3.4 km at 30 s, well inside the 30 km pad.
+- Every candidate's closest approach lies within one step of a sample of the same block, so each pair is checked against bands that contain both objects' radii at that time.
+
+**Tests.** `tests/test_ap_filter.py` covers the formulas and the widening. `tests/test_performance_regression.py` checks that events are identical with the filter on and off.
