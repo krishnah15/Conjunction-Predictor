@@ -36,3 +36,27 @@ Running log of environment facts and any differences between the spec (`skill.md
 
 - **pandas 3.x is installed** (the spec only requires `>=2.0`). pandas 3 enables copy-on-write and a default string dtype. Code must not rely on chained assignment or on string columns being `object` dtype.
 - **SSL on this machine:** pip 24.0 (bundled with the venv) failed with `CERTIFICATE_VERIFY_FAILED` against PyPI, probably because local software intercepts HTTPS. Running `pip install --use-feature=truststore -U pip` once (which uses the Windows certificate store) fixed it, and newer pip uses the OS store by default. `requests` uses `certifi`, not the OS store, so the CelesTrak download in Phase 1 may hit the same error. This will be handled when Phase 1 is implemented, without disabling certificate verification.
+
+## Phase 1: catalog ingestion (recorded 2026-12-11)
+
+**Deviations from the spec (user-approved where noted)**
+
+- **New dependency `truststore` (approved by the user).** The CelesTrak download failed with `CERTIFICATE_VERIFY_FAILED`. The certificate presented for celestrak.org was issued by `Avast Web/Mail Shield Root` (Avast antivirus HTTPS scanning), which is trusted in the Windows store but not in `certifi`. `fetch_group` calls `truststore.inject_into_ssl()` right before a real download, so verification uses the OS trust store. Certificate verification is never disabled. Tests patch this call out.
+- **`build_satrecs` returns `(df, satrecs)`** instead of only `list[Satrec]`. Dropping objects that fail to initialize while keeping the DataFrame and list index-aligned requires returning the filtered DataFrame too.
+- **Catalog row order:** after deduplication, rows are sorted by `NORAD_CAT_ID`. The global object index is therefore deterministic regardless of the order of group files, and `i < j` implies `norad_i < norad_j`.
+- **Raw OMM strings** are kept per row in the `omm_fields` column (dicts from `omm.parse_csv`). Satrecs are initialized only from these, so they stay index-aligned through dedupe and filtering, and later worker processes can rebuild satrecs from them (Phase 9).
+- **Network guard:** `tests/conftest.py` makes any socket connection inside a test raise, which enforces the offline-tests rule.
+- **The CLI accepts `--group` more than once** (for example `--group active --group cosmos-2251-debris`).
+
+**Observations from the first real download (2026-12-11)**
+
+- All five spec groups returned valid CSV: `active`, `cosmos-2251-debris`, `iridium-33-debris`, `fengyun-1c-debris`, `cosmos-1408-debris`.
+- Combined: 19,643 rows and 19,643 unique objects. These five groups currently share no objects, but dedupe is still applied and tested.
+- `cosmos-1408-debris` contains only 2 objects (most of the debris has re-entered).
+- 1,188 objects have catalog numbers above 99999 (max 101642). All initialized with `satrec.error == 0`, so the CSV/OMM path handles large catalog numbers.
+- `epoch_age_days` in the CLI is signed (now minus epoch). One object, CXO (25867), has an epoch about 1.1 days in the future, as published by CelesTrak. Phase 5 uses the absolute age, per the spec.
+
+**Fixture `tests/fixtures/sample_gp.csv`** (40 rows, copied byte-for-byte from the 2026-12-11 download):
+- ISS (25544), plus the co-orbiting ISS (NAUKA) 49044, SOYUZ-MS 29 (100057, above 99999) and CREW DRAGON 13 (100882), useful later for the co-orbit filter.
+- 16 from `cosmos-2251-debris` (includes the COSMOS 2251 parent body), 12 from `iridium-33-debris` (includes IRIDIUM 33), 6 from `fengyun-1c-debris` and 2 from `cosmos-1408-debris`.
+- Selection: within each group, rows sorted by NORAD ID and taken at an even stride.
