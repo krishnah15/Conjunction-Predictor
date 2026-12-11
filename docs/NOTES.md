@@ -237,3 +237,27 @@ All measurements are in `docs/BENCHMARKS.md`, with raw output under `outputs/ben
   - `--workers` is validated to be >= 1.
 - **Regression tests:** `tests/test_performance_regression.py` checks that events are identical for workers 1 vs 2, AP filter on/off, pre-check on/off, everything off, and block sizes 1, 2, 64 and 5000. It also checks that the pre-check never rejects a reachable miss (5,000 random accelerated motions). `tests/test_ap_filter.py` covers the formulas and widening.
 - **Not done:** numba (the profile no longer has a single hot spot).
+
+## Phase 10: visualization (recorded 2026-12-12)
+
+- **API check (plotly 7.2.0):**
+  - `make_subplots(specs=[[{"type": "scene"}, {"type": "xy"}]])` mixes 3D and 2D panels, and `add_vline(row=1, col=2)` targets the 2D panel.
+  - `write_html(include_plotlyjs=True, full_html=True)` embeds plotly.js (about 5 MB per file) with no external `<script src>`. The one `cdn.plot.ly` string inside plotly.js is a map-tile default this tool does not use.
+  - `Satrec.sgp4_array(jd, fr)` (sgp4 2.27) propagates the plot samples. `Satrec.satnum` equals `NORAD_CAT_ID` for every fixture object, including 6-digit IDs.
+- **Sampling:** the 1 s samples are centred on the TCA (`TCA + k s`). A grid starting at `TCA - window` would put the TCA between samples, and at 15 km/s the plotted minimum would then be up to about 7 km above the miss distance. The spec's 0.01 km test needs the TCA itself to be a sample. A mutation that shifts the grid by 0.5 s fails 6 tests.
+- **Objects A and B** are matched to `event.i` and `event.j` by `satnum`, because `Encounter` keeps `i < j` while A is the smaller NORAD ID.
+- **`conjunction plot` / `plot-all`:**
+  - Each event is rebuilt from its CSV row: a one-sample grid at the CSV TCA, re-propagated from the same `--group`/`--csv` source.
+  - `--max-age-hours` defaults to infinity, so the plot reuses the cached element sets the run used instead of re-downloading.
+  - If the separation re-propagated at the CSV TCA differs from the CSV miss by more than 0.01 km, the command prints a warning (the catalog changed since the run) and still plots.
+- **Colours:** the reference palette's categorical slots 1 and 2 (blue `#257de0` for A, orange `#f47230` for B), validated with the dataviz skill's script: colour-blind ΔE 26.6, normal-vision ΔE 35.2, all checks pass. Orange is below 3:1 contrast on white, so both TCA markers carry text labels in dark ink, in addition to the legend.
+- **Visual acceptance:** opened `outputs/event1.html` (rank 1 of the debris fixture, 24 h from 2026-12-11T06:00Z) and `event2.html` in the browser pane.
+  - The pane cannot open files over 2 MB from disk, so `outputs/` was served on localhost via `.claude/launch.json` (config `plots`).
+  - In both plots the two paths cross at the TCA markers, and the separation curve's minimum sits on the TCA line at the miss distance. Hover tooltips work.
+  - Fixed after looking: overlapping TCA labels, the TCA line label colliding with the panel title, and the Earth's lighting seam and label occlusion (the Earth is now flat-shaded at 45% opacity).
+- **Font (user request, 2026-12-12):** the plots use Montserrat from Google Fonts. The user's three `<link>` tags go in each page's `<head>`, with font stack `Montserrat, Arial, sans-serif`. plotly.js stays embedded.
+  - **First attempt (failed):** redraw with `Plotly.redraw` once `document.fonts.ready` resolved. In the browser pane this crashed the page, which then reloaded about every 20 s (blank page; the server log showed repeated GETs). Without the redraw the page loaded normally, but the 3D scene's labels, drawn once on its WebGL canvas, stayed in the fallback font.
+  - **Final approach:** `viz.figure_page` builds the page itself (`plotly.offline.get_plotlyjs()` plus the figure JSON). The first `Plotly.newPlot` runs only once `document.fonts.load("400 12px Montserrat")` settles, or after `FONT_WAIT_MS = 3000`, whichever comes first.
+  - **Checked in the browser pane:** the page loads once. The Montserrat variable face (100–900) loads, and the title, legend, axes and 3D labels render in it.
+  - **Simulated offline** (font URLs pointed at a closed local port, so the request failed in 8 ms): the plot drew in Arial.
+  - **Limitation:** a font request that hangs rather than fails (for example behind a captive portal) blocks the page like any page with a render-blocking stylesheet, until the browser gives up on it.

@@ -1,13 +1,16 @@
 """The ``conjunction`` command-line interface.
 
 Subcommands:
-    fetch  Download (or reuse cached) CelesTrak GP groups.
-    run    Screen a catalog for conjunctions and write an events CSV.
+    fetch     Download (or reuse cached) CelesTrak GP groups.
+    run       Screen a catalog for conjunctions and write an events CSV.
+    plot      Interactive HTML plot of one event from an events CSV.
+    plot-all  HTML plots of the top events of an events CSV.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import logging
 import sys
 from collections.abc import Sequence
@@ -32,6 +35,7 @@ from conjunction.probability import (
 )
 from conjunction.screening import ScreenParams
 from conjunction.timegrid import TimeGrid
+from conjunction.viz import DEFAULT_WINDOW_S, event_from_row, plot_event
 
 logger = logging.getLogger("conjunction")
 
@@ -129,7 +133,34 @@ def build_parser() -> argparse.ArgumentParser:
         "(timings in docs/BENCHMARKS.md)",
     )
     run.add_argument("--block-steps", type=int, default=None, help=argparse.SUPPRESS)
+
+    plot = sub.add_parser("plot", help="interactive HTML plot of one event from an events CSV")
+    _add_plot_source_args(plot)
+    plot.add_argument("--rank", type=_positive_int, default=1, help="event_id (rank) to plot")
+    plot.add_argument("--out", type=Path, default=None, help="HTML path (default: outputs/event<rank>.html)")
+
+    plot_all = sub.add_parser("plot-all", help="HTML plots of the top events of an events CSV")
+    _add_plot_source_args(plot_all)
+    plot_all.add_argument("--top", type=_positive_int, default=10, help="number of events")
+    plot_all.add_argument("--outdir", type=Path, default=Path("outputs/plots"))
     return parser
+
+
+def _add_plot_source_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--events", type=Path, default=Path("outputs/events.csv"), help="events CSV")
+    src = p.add_argument_group("catalog source: the same --group/--csv as the run")
+    src.add_argument("--group", action="append", default=[], help="CelesTrak group (repeatable)")
+    src.add_argument("--csv", action="append", type=Path, default=[], help="local GP CSV file (repeatable)")
+    p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+    p.add_argument(
+        "--max-age-hours", type=float, default=float("inf"),
+        help="re-download cached groups older than this (default: always reuse the cache, "
+        "so the plot uses the element sets the run used)",
+    )
+    p.add_argument(
+        "--window", type=_positive_float, default=DEFAULT_WINDOW_S,
+        help="plot TCA +/- this many seconds (sampled every 1 s)",
+    )
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -210,13 +241,82 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _plot_events(args: argparse.Namespace, rows: pd.DataFrame, out_paths: list[Path]) -> int:
+    """Reconstruct ``rows`` of an events CSV from the catalog and write one HTML each."""
+    if importlib.util.find_spec("plotly") is None:  # optional extra
+        print('error: plotting needs plotly: pip install -e ".[viz]"', file=sys.stderr)
+        return 2
+    if not args.group and not args.csv:
+        print("error: give the run's catalog source: --group and/or --csv", file=sys.stderr)
+        return 2
+
+    paths = [fetch_group(g, args.cache_dir, args.max_age_hours) for g in args.group]
+    df = load_catalog(paths + list(args.csv))
+    needed = set(rows["norad_a"].astype(int)) | set(rows["norad_b"].astype(int))
+    df, satrecs = build_satrecs(df[df["NORAD_CAT_ID"].isin(needed)].reset_index(drop=True))
+    by_norad = {int(n): s for n, s in zip(df["NORAD_CAT_ID"], satrecs)}
+
+    code = 0
+    for (_, row), out in zip(rows.iterrows(), out_paths):
+        try:
+            rec = event_from_row(row, by_norad)
+        except KeyError as exc:
+            print(f"error: event {row['event_id']}: {exc.args[0]}", file=sys.stderr)
+            code = 1
+            continue
+        if not rec.matches_run:
+            print(
+                f"warning: event {row['event_id']}: separation at the CSV's TCA is "
+                f"{rec.sep_at_tca_km:.3f} km but the CSV says {rec.event.miss_km:.3f} km; "
+                "the catalog's element sets are probably not the ones the run used",
+                file=sys.stderr,
+            )
+        path = plot_event(rec.event, rec.grid, rec.satrecs, args.window, out)
+        ev = rec.event
+        print(
+            f"event {row['event_id']}: {ev.name_a} ({ev.norad_a}) x {ev.name_b} ({ev.norad_b}), "
+            f"miss {ev.miss_km:.3f} km -> {path}"
+        )
+    return code
+
+
+def _read_events(path: Path) -> pd.DataFrame | None:
+    if not Path(path).is_file():
+        print(f"error: events CSV not found: {path}", file=sys.stderr)
+        return None
+    return pd.read_csv(path).sort_values("event_id").reset_index(drop=True)
+
+
+def cmd_plot(args: argparse.Namespace) -> int:
+    """Plot one event (by rank) from an events CSV."""
+    events = _read_events(args.events)
+    if events is None:
+        return 2
+    rows = events[events["event_id"] == args.rank]
+    if rows.empty:
+        print(f"error: no event_id {args.rank} in {args.events} ({len(events)} events)", file=sys.stderr)
+        return 2
+    out = args.out or Path("outputs") / f"event{args.rank}.html"
+    return _plot_events(args, rows, [out])
+
+
+def cmd_plot_all(args: argparse.Namespace) -> int:
+    """Plot the ``--top`` events of an events CSV into ``--outdir``."""
+    events = _read_events(args.events)
+    if events is None:
+        return 2
+    rows = events.head(args.top)
+    outs = [args.outdir / f"event{int(e):03d}.html" for e in rows["event_id"]]
+    return _plot_events(args, rows, outs)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``conjunction`` command."""
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s"
     )
-    handlers = {"fetch": cmd_fetch, "run": cmd_run}
+    handlers = {"fetch": cmd_fetch, "run": cmd_run, "plot": cmd_plot, "plot-all": cmd_plot_all}
     return handlers[args.command](args)
 
 
