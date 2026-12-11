@@ -84,7 +84,7 @@ Running log of environment facts and any differences between the spec (`skill.md
 
 ## Phase 3: brute-force oracle (recorded 2026-12-11)
 
-**Status: scanning logic complete. Refinement is a PLACEHOLDER until Phase 5.** Per the spec, Phases 3 and 5 are committed together.
+**Status: complete. The placeholder refinement described below was replaced in Phase 5** (see the Phase 5 section). Per the spec, Phases 3 and 5 are committed together.
 
 - `src/conjunction/refine.py` currently contains:
   - the shared interface: `StateFn`, `RefinedState`, `RefineFn`;
@@ -126,3 +126,22 @@ Running log of environment facts and any differences between the spec (`skill.md
 **Mutation checks (to confirm the tests can fail)**
 - Removing the `|v_rel| * h` term from the pair bound fails 9 tests: the head-on and random tests miss events.
 - Removing the halo steps fails the chunk-invariance test. The first version of that test missed this bug: its boundary pairs were fast, so they were candidates at a single step only, and a missing halo could not create a spurious minimum. The boundary pairs were changed to 1 km/s, and the test now asserts that they are candidates on both sides of the minimum, a precondition for detecting halo bugs.
+
+## Phase 5: refinement, RTN frame, filters (recorded 2026-12-11)
+
+**Implementation (spec 5.5 and 5.6, no algorithm change)**
+- `refine_pair(state_fn, i, j, t_center_s, horizon_s, step_s)` minimizes `|r_j - r_i|^2` with `minimize_scalar(method="bounded", options={"xatol": 1e-3})` over `[t_center - step, t_center + step]` clipped to `[0, horizon_s]`. If any state evaluation fails, the candidate is aborted and the function returns `None`.
+- `rtn_components` follows spec 5.6 exactly. `make_encounter` builds the spec's `Encounter`. Object A, which is the RTN origin, is always the smaller NORAD ID. If the catalog index order disagrees with NORAD order, the pair is swapped; a test covers this with an unsorted catalog.
+- `filters.dedupe_events` merges same-pair events whose TCAs differ by **less than** `step_s` (wording from Phase 5 step 4). Clusters are chained: an event joins if it is within `step_s` of the previous event of that pair. Each cluster keeps the smallest miss distance. Real repeat conjunctions of one pair are roughly half an orbit apart (more than 40 minutes), so the choice of `<` versus `<=` cannot merge distinct real events.
+- `filters.epoch_age_days(sat, jd, fr) = |(jd - jdsatepoch) + (fr - jdsatepochF)|`. `jdsatepochF` exists in sgp4 2.27, so no fallback was needed.
+- The brute-force oracle now uses the real `refine_pair` and deduplicates its output.
+
+**Decisions and deviations**
+- **"Minimum lies outside the horizon" rule.** The bounded minimizer can only return points inside `[0, horizon_s]`, so a TCA outside the horizon shows up as a minimum clipped to an edge. When the result lies within 10 ms of an edge, the linear estimate `t* = tca - (rho . v_rel) / |v_rel|^2` is computed. The event is discarded only if `t*` is outside the horizon. A real TCA just inside the edge (tested at 0.5 ms from each edge) is kept, and a pair still separating at the start or still closing at the end is discarded.
+- **Horizon used for refinement:** `grid.last_offset_s`, which is `(K-1) * step_s`, the last sampled time. Both the oracle and the pipeline use the same value.
+- **`RefinedState`** now stores both full states (`r_i, v_i, r_j, v_j`). `rel_pos_km` is a derived property. This lets `make_encounter` swap the primary without re-propagating.
+- **`brute_force_events` returns deduplicated `RefinedState`s**, not `Encounter`s. Building an `Encounter` needs catalog names and NORAD IDs, which the spec's oracle signature does not take; callers convert with `make_encounter`. Phase 7 compares pair, TCA and miss distance, which `RefinedState` carries.
+- **Altitude** is `|r| - 6378.137 km` (spherical Earth, WGS-84 equatorial radius), as an illustrative figure.
+
+**Measured precision on real orbits (fixture, 30 min at 1 s step, 500 km threshold, 30 events)**
+- Each refined TCA was compared with a dense scan of the separation at 0.1 ms resolution (plus or minus 50 ms around the TCA). The largest TCA difference was 1.0e-4 s, which is one scan cell. The refined miss distance exceeded the dense-scan minimum by at most 9.0e-11 km.
