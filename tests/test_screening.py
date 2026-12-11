@@ -178,6 +178,24 @@ def test_slow_co_moving_pair_excluded_unless_filter_disabled() -> None:
     assert cd[0] == pytest.approx(1.0) and cv[0] == pytest.approx(0.001)
 
 
+def test_slow_pairs_are_reported_not_silently_dropped() -> None:
+    step_s, n_steps = 10.0, 11
+    pos, vel, valid = sample_linear(
+        r_tca_km=[[7000.0, 0.0, 0.0], [7001.0, 0.0, 0.0], [9000.0, 0.0, 0.0]],
+        v_kms=[[0.0, 7.5, 0.0], [0.001, 7.5, 0.0], [0.0, -7.0, 0.0]],
+        tca_s=0.0,
+        n_steps=n_steps,
+        step_s=step_s,
+    )
+    params = ScreenParams(threshold_km=THRESHOLD_KM, step_s=step_s)
+    slow: list[np.ndarray] = []
+    out = screen_block(pos, vel, valid, params, 1, 10, slow_keys=slow)
+    assert out.size == 0
+    keys = np.concatenate(slow)
+    assert len(keys) == 9  # one entry per owned step (1..9)
+    assert set(keys.tolist()) == {0 * 3 + 1}  # only pair (0, 1)
+
+
 # --------------------------------------------------------------- invalid data
 
 

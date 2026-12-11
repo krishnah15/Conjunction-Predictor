@@ -75,7 +75,11 @@ def _empty_candidates() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 
 def candidates_at_step(
-    pos_k: np.ndarray, vel_k: np.ndarray, valid_k: np.ndarray, params: ScreenParams
+    pos_k: np.ndarray,
+    vel_k: np.ndarray,
+    valid_k: np.ndarray,
+    params: ScreenParams,
+    slow_keys: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Candidate pairs at one step (spec Section 5.3).
 
@@ -84,6 +88,9 @@ def candidates_at_step(
         vel_k: Velocities (N, 3), km/s.
         valid_k: Validity mask (N,).
         params: Screening parameters.
+        slow_keys: If given, receives an int64 array of pair keys ``i * N + j``
+            for pairs inside their bound but removed by the co-orbit speed
+            filter, so callers can report them instead of dropping them silently.
 
     Returns:
         ``(i, j, dist_km, vrel_kms)`` with global indices ``i < j``, sorted by
@@ -105,7 +112,12 @@ def candidates_at_step(
     dist_km = np.linalg.norm(pos_k[gj] - pos_k[gi], axis=1)
     vrel_kms = np.linalg.norm(vel_k[gj] - vel_k[gi], axis=1)
 
-    keep = (dist_km <= params.pair_bound_km(vrel_kms)) & (vrel_kms >= params.min_rel_speed_kms)
+    in_bound = dist_km <= params.pair_bound_km(vrel_kms)
+    fast = vrel_kms >= params.min_rel_speed_kms
+    if slow_keys is not None:
+        slow = in_bound & ~fast
+        slow_keys.append(gi[slow] * np.int64(len(valid_k)) + gj[slow])
+    keep = in_bound & fast
     gi, gj, dist_km, vrel_kms = gi[keep], gj[keep], dist_km[keep], vrel_kms[keep]
 
     order = np.lexsort((gj, gi))
@@ -119,6 +131,7 @@ def screen_block(
     params: ScreenParams,
     own_lo: int,
     own_hi: int,
+    slow_keys: list[np.ndarray] | None = None,
 ) -> np.ndarray:
     """Sampled local minima at the block's owned steps (spec Section 5.4).
 
@@ -132,6 +145,8 @@ def screen_block(
         valid: Shape (N, T).
         params: Screening parameters.
         own_lo, own_hi: Owned local steps ``[own_lo, own_hi)``.
+        slow_keys: Optional collector for co-orbit-filtered pair keys at owned
+            steps (see ``candidates_at_step``).
 
     Returns:
         Structured array (``MINIMA_DTYPE``) of minima at owned steps, sorted by
@@ -147,7 +162,10 @@ def screen_block(
     t_lo, t_hi = max(own_lo - 1, 0), min(own_hi + 1, n_t)
     parts_i, parts_j, parts_k, parts_d = [], [], [], []
     for t in range(t_lo, t_hi):
-        ci, cj, cd, _ = candidates_at_step(pos[:, t, :], vel[:, t, :], valid[:, t], params)
+        owned = own_lo <= t < own_hi
+        ci, cj, cd, _ = candidates_at_step(
+            pos[:, t, :], vel[:, t, :], valid[:, t], params, slow_keys if owned else None
+        )
         parts_i.append(ci)
         parts_j.append(cj)
         parts_d.append(cd)

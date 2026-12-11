@@ -145,3 +145,44 @@ Running log of environment facts and any differences between the spec (`skill.md
 
 **Measured precision on real orbits (fixture, 30 min at 1 s step, 500 km threshold, 30 events)**
 - Each refined TCA was compared with a dense scan of the separation at 0.1 ms resolution (plus or minus 50 ms around the TCA). The largest TCA difference was 1.0e-4 s, which is one scan cell. The refined miss distance exceeded the dense-scan minimum by at most 9.0e-11 km.
+
+## Phase 6: pipeline and CLI (recorded 2026-12-11)
+
+**Implementation**
+- `pipeline.run_screening` runs these stages in order:
+  - build the `SatrecArray` once;
+  - loop over halo blocks from `screening.block_ranges`, calling `propagate_block` and then `screen_block`;
+  - map local steps to global ones and refine every candidate;
+  - filter by threshold and speed, dedupe, then build an `Encounter` for each event;
+  - sort by `miss_km`, breaking ties by NORAD IDs and then TCA, so the output is deterministic.
+- `RunStats` records counts and timings for each stage. The CLI prints the top-10 table and the stats.
+- The CSV has the spec's columns in the spec's order. `event_id` is the 1-based rank by miss distance. `tca_utc` is formatted `YYYY-MM-DDTHH:MM:SS.ffffffZ`. `pc` is blank unless computed.
+
+**Deviations and decisions**
+- **`run_screening` returns `(events, stats)`** rather than only `list[Encounter]`, because the spec also requires a `RunStats` object and returning both is the simplest correct way.
+- **`block_steps` means owned steps per block;** the halo steps are added on top. When it is not given, it is the memory-budget block length minus the 2 halo steps.
+- **Co-orbit pairs are counted, not silently dropped (pitfalls checklist).** `candidates_at_step` and `screen_block` accept an optional `slow_keys` collector. The pipeline reports `n_slow_pairs_screened_out`, the number of distinct pairs removed by the speed filter at screening level. Refinement-level speed rejections are counted separately as `n_rejected_speed`.
+- **`workers > 1` raises `NotImplementedError`** until Phase 9. **`--pc` exits with a message** until Phase 8, but `--sigma-km` and `--hbr-m` are already accepted.
+- **`conjunction plot` is not registered yet.** It is added in Phase 10, the phase that implements it.
+- **Extra CLI options:** `--cache-dir`; `-v` for debug logging; a hidden `--block-steps` for testing.
+- **`--start` parsing:** `Z` and explicit offsets are honored; a time without a timezone is taken as UTC. The default is the current UTC time truncated to the second.
+- **`--max-epoch-age-days` uses the signed age** (start minus epoch). Objects whose epoch lies after the start are never dropped. The number dropped is always printed.
+- **Caveat about the spec's fixture acceptance command:** it uses the default start, which is now. The fixture epochs are from 2026-12-10/11, so from about 2027-01-10 the default 30-day epoch filter drops every fixture object and the command exits with "fewer than 2 objects". Use `--start 2026-12-11T00:00:00Z` (or a larger `--max-epoch-age-days`) to reproduce it later. The tests use a fixed start and are not affected.
+
+**Early cross-check against the oracle (informal, before Phase 7)**
+- Fixture, start 2026-12-11T00:00Z, 2 h, 200 km threshold. Pipeline at a 10 s step versus brute force at a 1 s step: 28 events from each.
+- Every oracle event matched a pipeline event (same pair, TCA within 0.5 s, miss within 0.01 km), and vice versa.
+
+**Acceptance runs**
+- Fixture, `--hours 2 --step 10 --threshold 200`, default start 2026-12-11T12:58:55Z: 40 objects, 721 steps, 30 candidates, 16 events, 6 co-orbiting pairs counted (the ISS stack), total 0.139 s.
+- `active` catalog, `--hours 6 --step 10 --threshold 5`, start 2026-12-11T12:59:12Z, cached data downloaded 2026-12-11. Single process, version before the Phase 9 optimizations.
+  - **Machine:** AMD Ryzen 5 5500U (6 cores, 12 threads), 15.3 GB RAM, Windows 11, Python 3.11.9, numpy 2.4.6, scipy 1.17.1, sgp4 2.27.
+  - **Counts:**
+    - 16,961 objects, 2,161 steps in 2 blocks (the memory budget allows about 1,840 steps per block).
+    - 1,314,303 candidates. 1,304,203 were rejected after refinement (miss > 5 km) and 659 were discarded by refinement.
+    - 128 co-orbiting pairs were counted and screened out.
+    - Result: **9,441 events**.
+  - **Timings:** propagation 18.7 s, screening 53.1 s, **refinement 553.6 s**, total 625.4 s.
+  - **Observation for Phase 9:** refinement takes 89% of the run time, and 99.2% of refined candidates end up beyond the threshold. Most are pairs in dense Starlink shells, which the apogee/perigee filter cannot separate because their altitude ranges overlap. Speeding this up is Phase 9's job. Any change that drops candidates before refinement is an algorithm change and must be discussed first (spec rule 8).
+- **Renamed `n_refine_failed` to `n_refine_discarded`**, because `refine_pair` returns `None` both for propagation failures and for a TCA outside the window. The two causes are not counted separately.
+- CLI output redirected to a file is buffered by Python, so the summary only appears at the end of the run.
