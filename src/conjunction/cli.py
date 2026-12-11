@@ -24,6 +24,12 @@ from conjunction.catalog import (
     load_catalog,
 )
 from conjunction.pipeline import run_screening, summary_table, write_events_csv
+from conjunction.probability import (
+    DEFAULT_HBR_KM,
+    DEFAULT_SIGMA_KM,
+    PC_DISCLAIMER,
+    PcParams,
+)
 from conjunction.screening import ScreenParams
 from conjunction.timegrid import TimeGrid
 
@@ -92,9 +98,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-epoch-age-days", type=_non_negative_float, default=30.0,
         help="drop objects whose element epoch is older than this relative to --start",
     )
-    run.add_argument("--pc", action="store_true", help="compute illustrative Pc (Phase 8)")
-    run.add_argument("--sigma-km", type=_positive_float, default=1.0, help="Pc: combined 1-sigma, km")
-    run.add_argument("--hbr-m", type=_positive_float, default=10.0, help="Pc: combined hard-body radius, m")
+    run.add_argument(
+        "--pc", action="store_true",
+        help="add an ILLUSTRATIVE collision probability (pc column). It assumes an isotropic "
+        "2D Gaussian with combined sigma --sigma-km and hard-body radius --hbr-m; GP data has "
+        "no covariance, so this is not an operational Pc. See docs/ALGORITHM.md",
+    )
+    run.add_argument(
+        "--sigma-km", type=_positive_float, default=DEFAULT_SIGMA_KM,
+        help="Pc: assumed combined isotropic 1-sigma position uncertainty, km (default: %(default)g)",
+    )
+    run.add_argument(
+        "--hbr-m", type=_positive_float, default=DEFAULT_HBR_KM * 1000.0,
+        help="Pc: assumed combined hard-body radius, metres (default: %(default)g)",
+    )
     run.add_argument("--out", type=Path, default=Path("outputs/events.csv"), help="events CSV path")
     run.add_argument("--workers", type=int, default=1, help="worker processes (Phase 9)")
     run.add_argument("--block-steps", type=int, default=None, help=argparse.SUPPRESS)
@@ -139,10 +156,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.group and not args.csv:
         print("error: give at least one --group or --csv", file=sys.stderr)
         return 2
-    if args.pc:
-        print("error: --pc is implemented in Phase 8", file=sys.stderr)
-        return 2
-
     start = args.start or datetime.now(timezone.utc).replace(microsecond=0)
     df, satrecs = _load_inputs(args)
     df, satrecs = _apply_epoch_filter(df, satrecs, start, args.max_epoch_age_days)
@@ -160,8 +173,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"screening radius {params.screening_radius_km:.2f} km"
     )
 
+    pc_params = PcParams(sigma_km=args.sigma_km, hbr_km=args.hbr_m / 1000.0) if args.pc else None
+    if pc_params is not None:
+        print(
+            f"Pc: sigma {pc_params.sigma_km:g} km, hard-body radius {args.hbr_m:g} m. "
+            f"{PC_DISCLAIMER}"
+        )
+
     events, stats = run_screening(
-        satrecs, df, grid, params, block_steps=args.block_steps, workers=args.workers
+        satrecs, df, grid, params,
+        block_steps=args.block_steps, workers=args.workers, pc_params=pc_params,
     )
     out = write_events_csv(events, args.out)
 

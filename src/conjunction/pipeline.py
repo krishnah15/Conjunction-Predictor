@@ -17,6 +17,7 @@ import pandas as pd
 from sgp4.api import Satrec, SatrecArray
 
 from conjunction.filters import dedupe_events
+from conjunction.probability import PcParams, pc_isotropic
 from conjunction.propagate import block_steps_for_budget, propagate_block
 from conjunction.refine import (
     Encounter,
@@ -135,6 +136,12 @@ def _refine_candidates(
     return kept
 
 
+def _pc_for(state: RefinedState, pc_params: PcParams | None) -> float | None:
+    if pc_params is None:
+        return None
+    return pc_isotropic(state.miss_km, pc_params.sigma_km, pc_params.hbr_km)
+
+
 def run_screening(
     satrecs: Sequence[Satrec],
     catalog_df: pd.DataFrame,
@@ -142,6 +149,7 @@ def run_screening(
     params: ScreenParams,
     block_steps: int | None = None,
     workers: int = 1,
+    pc_params: PcParams | None = None,
 ) -> tuple[list[Encounter], RunStats]:
     """Find all conjunctions among ``satrecs`` on ``grid``.
 
@@ -153,6 +161,8 @@ def run_screening(
         block_steps: Owned steps per time block (halo steps are added on top).
             Default: the largest block that fits the memory budget.
         workers: Number of worker processes (only 1 until Phase 9).
+        pc_params: If given, fill each event's illustrative ``pc``
+            (``probability.pc_isotropic``); otherwise ``pc`` stays None.
 
     Returns:
         ``(events, stats)``: events sorted by ``miss_km`` ascending (ties by
@@ -177,7 +187,10 @@ def run_screening(
     refined = _refine_candidates(satrecs, grid, params, cand, stats)
     deduped = dedupe_events(refined, grid.step_s)
     stats.n_duplicates_merged = len(refined) - len(deduped)
-    events = [make_encounter(s, catalog_df, satrecs, grid) for s in deduped]
+    events = [
+        make_encounter(s, catalog_df, satrecs, grid, pc=_pc_for(s, pc_params))
+        for s in deduped
+    ]
     events.sort(key=lambda e: (e.miss_km, e.norad_a, e.norad_b, e.tca_offset_s))
     stats.t_refinement_s = time.perf_counter() - t0
 
@@ -211,18 +224,27 @@ def write_events_csv(events: Sequence[Encounter], path: Path) -> Path:
 
 
 def summary_table(events: Sequence[Encounter], top: int = 10) -> str:
-    """Fixed-width text table of the ``top`` closest events."""
+    """Fixed-width text table of the ``top`` closest events.
+
+    A ``PC (illus.)`` column is added only when the events carry a Pc.
+    """
     if not events:
         return "No conjunctions found."
+    show_pc = any(ev.pc is not None for ev in events)
     header = (
         f"{'#':>3}  {'NORAD A':>7}  {'NAME A':<24}  {'NORAD B':>7}  {'NAME B':<24}  "
         f"{'TCA (UTC)':<24}  {'MISS km':>9}  {'VREL km/s':>9}"
     )
+    if show_pc:
+        header += f"  {'PC (illus.)':>11}"
     lines = [header, "-" * len(header)]
     for rank, ev in enumerate(events[:top], start=1):
-        lines.append(
+        line = (
             f"{rank:>3}  {ev.norad_a:>7}  {ev.name_a[:24]:<24}  {ev.norad_b:>7}  "
             f"{ev.name_b[:24]:<24}  {format_utc(ev.tca_utc)[:23] + 'Z':<24}  "
             f"{ev.miss_km:>9.3f}  {ev.rel_speed_kms:>9.3f}"
         )
+        if show_pc:
+            line += f"  {ev.pc:>11.3e}" if ev.pc is not None else f"  {'':>11}"
+        lines.append(line)
     return "\n".join(lines)

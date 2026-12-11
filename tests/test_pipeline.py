@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from conjunction import cli
 from conjunction.catalog import build_satrecs, load_catalog
 from conjunction.pipeline import CSV_COLUMNS, run_screening, write_events_csv
+from conjunction.probability import PcParams, pc_isotropic
 from conjunction.screening import ScreenParams
 from conjunction.timegrid import TimeGrid
 
@@ -155,3 +157,32 @@ def test_cli_requires_a_source(capsys) -> None:
 def test_parse_utc(text: str, expected: datetime) -> None:
     got = cli.parse_utc(text)
     assert got == expected and got.utcoffset().total_seconds() == 0
+
+
+def test_pc_params_fill_pc_and_change_nothing_else(catalog, grid, params, run_default) -> None:
+    df, sats = catalog
+    pc_params = PcParams(sigma_km=50.0, hbr_km=0.1)
+    with_pc, _ = run_screening(sats, df, grid, params, pc_params=pc_params)
+    base, _ = run_default
+    assert len(with_pc) == len(base)
+    for a, b in zip(with_pc, base):
+        assert a.pc == pc_isotropic(a.miss_km, 50.0, 0.1)
+        assert replace(a, pc=None) == b
+    assert any(e.pc > 0 for e in with_pc)
+
+
+def test_cli_pc_column(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "events.csv"
+    code = cli.main([
+        "run", "--csv", str(FIXTURE), "--start", "2026-12-11T00:00:00Z", "--hours", "2",
+        "--threshold", "200", "--pc", "--sigma-km", "50", "--hbr-m", "100", "--out", str(out),
+    ])
+    assert code == 0
+    df = pd.read_csv(out)
+    assert df["pc"].notna().all()
+    assert df["pc"].between(0.0, 1.0).all()
+    assert df["pc"].is_monotonic_decreasing  # sorted by miss, same sigma and radius
+    for miss, pc in zip(df["miss_km"], df["pc"]):
+        assert pc == pytest.approx(pc_isotropic(miss, 50.0, 0.1), rel=1e-12, abs=1e-300)
+    text = capsys.readouterr().out
+    assert "ILLUSTRATIVE ONLY" in text and "PC (illus.)" in text

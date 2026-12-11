@@ -200,3 +200,13 @@ Running log of environment facts and any differences between the spec (`skill.md
 - **7b result:** after waiting one hour (user-approved), exactly one more request was made: `ORDER=RELSPEED&MAX=999`. It succeeded. `python -m conjunction.socrates` now defaults to `--order RELSPEED`.
   - **Window** 2026-12-12 00:00 UTC + 24 h: 148 SOCRATES events, 26 of them comparable. 17 were found within 5 km, 7 were the same encounter at 5.7 to 12.5 km, and 2 were not found; for those 2, an independent 0.1 s scan gives 73.7 km and 118 km with our element sets.
   - **Explanation:** 25 of the 29 objects involved have newer element sets in our snapshot. Matched TCAs agree within 7.7 s and relative speeds within 0.0006 km/s.
+
+## Phase 8: Illustrative collision probability
+
+- **API check:** scipy 1.17.1 `ncx2` has shapes `df, nc`, and `ncx2.cdf(x, df, nc)` works at `nc = 0`. It returns NaN, not an error, for invalid inputs (NaN `x`, negative `nc`). `pc_isotropic` therefore validates its own arguments and raises `ValueError`.
+- **Numerical floor (measured):** with `hbr / sigma = 0.01`, `ncx2.cdf` agrees with the small-radius approximation to 0.24% at 14 sigma (1.4e-47). It returns exactly 0 from 15 sigma (true value about 7e-54). This is documented, not worked around.
+- **Defaults:** `--sigma-km 1`, `--hbr-m 10` (spec: `hbr_km = 0.01`). The CLI takes metres; `PcParams` holds kilometres.
+- **Wiring:** `run_screening(..., pc_params=PcParams(...))` fills `Encounter.pc`; without it `pc` stays None and the CSV column is blank (unchanged behaviour). Pc is computed from the refined miss distance, after dedupe.
+- **Deviation:** the spec allows the caveat in "the CSV header comment (or docs)". I put it in the docs, the CLI help and the run output instead of a `#` comment line in the CSV, so the CSV stays readable by plain CSV readers (Phase 10 plots read it).
+- **New file:** `docs/ALGORITHM.md`, which starts with the Pc section. Phase 11 completes it.
+- **Measured run** (debris_300 fixture, 24 h from 2026-12-11T06:00Z, 5 km, `--pc` defaults): 11 events. Pc ranges from 2.67e-05 (miss 1.119 km) to 3.29e-09 (miss 4.388 km) over the top 10. Total time 4.47 s.
