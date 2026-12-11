@@ -60,3 +60,24 @@ Running log of environment facts and any differences between the spec (`skill.md
 - ISS (25544), plus the co-orbiting ISS (NAUKA) 49044, SOYUZ-MS 29 (100057, above 99999) and CREW DRAGON 13 (100882), useful later for the co-orbit filter.
 - 16 from `cosmos-2251-debris` (includes the COSMOS 2251 parent body), 12 from `iridium-33-debris` (includes IRIDIUM 33), 6 from `fengyun-1c-debris` and 2 from `cosmos-1408-debris`.
 - Selection: within each group, rows sorted by NORAD ID and taken at an even stride.
+
+## Phase 2: time grid and propagation (recorded 2026-12-11)
+
+**API confirmed by introspection (sgp4 2.27)**
+- `jday(year, mon, day, hr, minute, sec)` takes `sec` as a float. `TimeGrid` passes `second + microsecond/1e6`. Leap seconds are not modeled (standard SGP4 practice).
+- `SatrecArray.sgp4(jd, fr)` returns `(e, r, v)` with shapes `(N, T)`, `(N, T, 3)` and `(N, T, 3)`. `e` is `uint8`; `r` and `v` are `float64`. This matches the spec.
+- **`SatrecArray` cannot be pickled** (`cannot pickle SatrecArray objects`). This confirms the Phase 9 plan: workers rebuild it from the raw `omm_fields` dicts.
+
+**Additions beyond the spec (no algorithm change)**
+- `TimeGrid.jd_fr_at_offsets(offsets_s)`: `(jd, fr)` for arbitrary offsets. `jd_fr(k0, k1)` uses it, and refinement will too.
+- `TimeGrid.last_offset_s`: offset of the final sample, `(K-1) * step_s`.
+- `TimeGrid.from_horizon` computes `floor(horizon_s / step_s)` with a 1e-9 relative tolerance so float division artifacts don't lose a step (`0.3 / 0.1 = 2.9999999999999996` gives 3).
+- Step ranges outside `[0, n_steps]` raise `IndexError`.
+- A start in a non-UTC timezone is converted to UTC; a naive start raises `ValueError`.
+- `block_steps_for_budget` counts halo steps as part of the block's step budget.
+- `python -m conjunction.propagate --group ... --steps 10` is the Phase 2 acceptance script.
+
+**Acceptance run (2026-12-11, start 11:33 UTC, 10 steps of 10 s)**
+- `active`: 16,961 objects, 0 invalid entries of 169,610.
+- All five groups: 19,643 objects, 0 invalid entries of 196,430.
+- With fresh element sets, no object returned an SGP4 error at the current time. The invalid-entry path (error codes, NaN and inf values set to NaN and excluded) is covered by synthetic tests in `tests/test_propagate.py`.
