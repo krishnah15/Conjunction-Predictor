@@ -271,3 +271,17 @@ All measurements are in `docs/BENCHMARKS.md`, with raw output under `outputs/ben
 - **Fixed after looking at the plot:** `add_hline(annotation_text=None)` on the second panel drew Plotly's default "new text" label, and the radial and cross-track end labels overlapped.
 - **Browser pane loading (environment, not the page):** pages served on `localhost:8765` sometimes stalled for about 19 s and then arrived truncated, ending with `ERR_CONNECTION_RESET`; the pane then retried, which looks like a reload loop. `curl` showed the same: `event1.html` via `localhost` took 19.0 s and arrived 3,749 bytes short, while `127.0.0.1` returned the full file in 0.09 s. Opening `http://127.0.0.1:8765/...` loads the plots reliably. The Phase 10 "reload loop" blamed on `Plotly.redraw` may have had this same cause; the delayed first draw used since then works either way, so nothing was changed.
 
+## Phase 12: anisotropic RTN Pc (recorded 2026-12-14, at the user's request)
+
+- **API check (scipy 1.17.1, numpy 2.4.6):**
+  - `scipy.integrate.quad(func, a, b, epsabs, epsrel, limit, points)` warns with `scipy.integrate.IntegrationWarning` on non-convergence. `pc_2d` turns that warning into a `RuntimeError`.
+  - `scipy.special.ndtr(-38.5)` is exactly 0 (no subnormals); `ndtr(-37.5)` is 4.6e-308.
+  - `np.linalg.eigh` on 2×2 matrices returned symmetric eigenvector matrices (determinant +1 or −1) in 20,000 random cases. So one mutation test (`eigvecs` vs `eigvecs.T`) is equivalent and cannot fail.
+- **Design:** `--sigma-rtn-km R T N` switches `--pc` to the Foster model with these per-object sigmas, applied to every object. Both objects get the same sigmas, so the result does not depend on which is A.
+  - **No default sigmas:** there is no measured source for them in this project, so choosing them is left to the user. The isotropic `--sigma-km` keeps its spec default.
+  - `--sigma-km` and `--sigma-rtn-km` both need `--pc` and cannot be combined (exit 2, before loading data).
+  - The CLI now also rejects `inf`/`nan` for `--sigma-km` and `--hbr-m` (an argparse error). Before, `inf` passed the parser and failed later with a traceback.
+- **Bug found while testing:** the first version integrated over the full `theta` range. With a disk 1000× the sigma it returned 8e-64 instead of 1, because `quad` never sampled the narrow peak. Fixed by cutting the range to the Gaussian's support and adding the peak as a break point (`docs/ALGORITHM.md` Section 12).
+- **Tolerance chosen from a measurement:** the RTN path projects the miss onto the encounter plane, which drops the along-velocity part left by the 1 ms TCA tolerance. At most 3.1 m on the fixtures, it changes Pc by at most 2.1e-7 relative versus the isotropic path, so the pipeline tests compare at `rel = 1e-7`.
+- **Not done:** covariance growth with element age, per-object sigmas from the CLI, Alfano/Chan series methods (Foster is checked against an independent 2D integral and Monte Carlo instead).
+

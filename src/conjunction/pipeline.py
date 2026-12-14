@@ -27,7 +27,7 @@ from conjunction.filters import (
     perigee_apogee_km,
     widen_with_sampled_radii,
 )
-from conjunction.probability import PcParams, pc_isotropic
+from conjunction.probability import PcParams
 from conjunction.propagate import (
     DEFAULT_MEMORY_BUDGET_BYTES,
     block_steps_for_budget,
@@ -244,7 +244,9 @@ def _default_own_steps(n_objects: int, n_steps: int, workers: int) -> int:
 def _pc_for(state: RefinedState, pc_params: PcParams | None) -> float | None:
     if pc_params is None:
         return None
-    return pc_isotropic(state.miss_km, pc_params.sigma_km, pc_params.hbr_km)
+    return pc_params.pc_for_states(
+        state.r_i_km, state.v_i_kms, state.r_j_km, state.v_j_kms, state.miss_km
+    )
 
 
 def run_screening(
@@ -272,7 +274,8 @@ def run_screening(
             4 blocks per worker). Results do not depend on it.
         workers: Worker processes (spawn). Results do not depend on it.
         pc_params: If given, fill each event's illustrative ``pc``
-            (``probability.pc_isotropic``); otherwise ``pc`` stays None.
+            (``PcParams.pc_for_states``: isotropic, or anisotropic RTN when
+            ``sigma_rtn`` is set); otherwise ``pc`` stays None.
         ap_filter: Apply the apogee/perigee pair filter (``params.ap_pad_km``
             margin; each object's mean band is widened to its sampled radii
             per block, see ``filters.widen_with_sampled_radii``).

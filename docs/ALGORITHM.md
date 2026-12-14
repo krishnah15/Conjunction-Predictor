@@ -164,10 +164,12 @@ Pc = P(|X| <= hbr) = ncx2.cdf((hbr / sigma)^2, df=2, nc=(d / sigma)^2)
 
 The same encounter spans 25 orders of magnitude depending on an assumption. For a small radius, Pc peaks at `sigma = d / sqrt(2)`, where `Pc_max ≈ hbr^2 / (e d^2)` (here 2.94e-05, matching the table). This is why an operational Pc needs real covariance.
 
-**What a real Pc would need (not implemented):**
+**What a real Pc would need:**
 - per-object covariance, propagated to TCA and anisotropic (RTN-aligned, usually much larger in-track than radially);
 - projection of that covariance onto the encounter plane;
-- 2D integration over the disk (Foster or Alfano methods), as listed in the spec's Phase 12 stretch goals.
+- 2D integration over the disk (Foster or Alfano methods).
+
+The last two are implemented in Section 12 (`--sigma-rtn-km`). The first is not: the per-axis sigmas are still assumed, because GP data has no covariance.
 
 **Where the caveat appears**
 - the `--pc` CLI help;
@@ -217,4 +219,57 @@ delta_r'' = a(r_ref + delta_r) - a(r_ref),   delta_r(t_b) = 0,   delta_r'(t_b) =
 | New miss (km) | 1.034 | 2.284 | 1.133 |
 
 In-track burns dominate because they change the orbital period. Along-track drift then grows roughly as `3 * dv * t` (CW), about 6.5 km after 6 h for 0.1 m/s. Radial and cross-track burns only cause oscillations with amplitudes of order `dv / n` to `2 dv / n` (0.10 to 0.19 km here: both objects are at 745 km, where `n` is about 1.05e-3 rad/s), and only part of that shows up in the miss distance. For the 0.1 m/s in-track burn, the new miss first exceeds 5 km when the burn is 15 h before TCA (the plot samples lead times hourly).
+
+## 12. Anisotropic RTN Pc, Foster's method (Phase 12)
+
+> **ILLUSTRATIVE ONLY.** The per-axis sigmas are assumptions: GP data has no covariance. This section makes the geometry of a real Pc calculation right; it does not make the inputs real.
+
+**Model** (`pc_rtn` and `pc_2d` in `src/conjunction/probability.py`; `conjunction run --pc --sigma-rtn-km R T N`)
+1. Each object's position error is a Gaussian that is diagonal in its **own** RTN frame (Section 7), with 1-sigma `R`, `T`, `N` (km). The CLI applies the same three values to every object.
+2. Each covariance is rotated to TEME, `C = M^T diag(R^2, T^2, N^2) M` (rows of `M` are the RTN axes). The two objects are independent, so `C_rel = C_A + C_B`.
+3. **Encounter plane:** perpendicular to the relative velocity `v_B - v_A`. Its `x` axis is the part of the relative position perpendicular to the velocity, and `y = v_hat × x`. The 2D covariance is `P C_rel P^T`, and the 2D mean is the projected miss vector.
+4. **Foster integral:** the Gaussian's mass inside the hard-body disk at the origin. The 2D Gaussian is rotated to its principal axes (the disk does not change), where it factorises. With `x = hbr sin(theta)`:
+
+   ```
+   Pc = ∫ phi(x; m1, s1) · [Phi((hbr cos θ - m2)/s2) - Phi((-hbr cos θ - m2)/s2)] · hbr cos θ dθ
+   ```
+
+   This is a smooth 1D integral, evaluated with `scipy.integrate.quad` (`epsrel = 1e-10`, `epsabs = 0`).
+5. **Assumptions:** straight-line relative motion near TCA (as in Section 10), and Gaussian errors fixed during the encounter.
+
+**Numerical details**
+- **Integration range:** the `theta` range is cut to where both factors exceed `exp(-40^2/2)` of their peak (below the smallest double), and the peak `x = m1` is a `quad` break point. Without this, a disk much larger than the sigmas (radius 1000 sigma) returned 8e-64 instead of 1, because `quad`'s samples missed the narrow peak. A test now covers it.
+- **Tail:** `Phi(hi) - Phi(lo)` uses the upper tails when both arguments are positive, so it does not cancel. Pc stays accurate far into the tail (6.95e-92 at 20 sigma), where `ncx2` already returns 0.
+- **Failure:** if `quad` reports non-convergence, `pc_2d` raises instead of returning a wrong value. 5,000 random cases (sigmas 1e-4 to 1e3 km, offsets 1e-3 to 1e3, radii 1e-3 to 1e2 km) raised none.
+- **Speed:** about 0.7 ms per Pc on average (3.3 ms worst over the 2,046-case isotropic sweep). On the debris fixture (11 events) the run time did not change measurably.
+
+**Checks** (`tests/test_probability_rtn.py`, `tests/test_pipeline.py`)
+- **Reduces to Section 10:** with equal sigmas on every axis, Foster equals `ncx2`. Worst gap 3.4e-12 relative over 2,046 cases: `hbr / sigma` from 1e-4 to 1e4, miss up to 14 sigma, several directions. Per-object sigmas `s_A` and `s_B` add in quadrature.
+- **Independent integral:** a Cartesian `dblquad` of the full correlated `multivariate_normal` pdf over the disk, for 12 random rotated covariances. Worst gap 8e-15 relative.
+- **Monte Carlo** (2,000,000 samples, within 3 standard errors):
+  - 2D, with aspect ratios up to 1000:1;
+  - 3D: each object's RTN error is sampled separately, and passes whose straight-line closest approach is inside the radius are counted. This checks the frames and the projection without using them.
+- **Geometry by hand:** in a head-on crossing along A's in-track axis, the in-track sigma has no effect, and radial and cross-track map onto the plane's axes. A swapped mapping changes Pc by more than 10%.
+- **Limits:**
+  - a disk much larger than the Gaussian gives 1;
+  - a Gaussian centred on the disk edge gives `0.5 - phi(0) s / (2 hbr)` (the curvature term);
+  - far tails match the small-radius approximation with its disk-average factor `2 I1(k hbr) / (k hbr)` to 1e-4.
+- **Properties:** Pc is in [0, 1], unchanged by rotating mean and covariance together, symmetric in A and B, decreases with miss and increases with radius. Validation rejects asymmetric, non-positive-definite and singular covariances.
+- **Pipeline:** the miss is projected onto the encounter plane, so it drops the along-velocity part left by the 1 ms TCA tolerance. That part is at most 3.1 m on the fixtures, and it changes the miss by at most 0.065 mm and Pc by at most 2.1e-7 relative compared with the isotropic path. Pc never changes any other event field.
+- **Mutation tests:** swapping the R and T axes (4 tests fail), dropping B's covariance (15), not squaring the sigmas (15), a sign error in the upper-tail difference (16), removing the integration-range cut (3), and not projecting out the relative velocity (2) are all detected.
+  - One mutant is equivalent here: `eigvecs @ m` instead of `eigvecs.T @ m`. numpy's `eigh` returned an exactly symmetric eigenvector matrix in 20,000 of 20,000 random 2×2 cases.
+
+**Example: the axes matter, not just the size.** Event 1 of the debris fixture (COSMOS 2251 DEB 34613 × 36453, miss 1.119 km, 14.09 km/s, hbr 10 m):
+- The miss is mostly radial: R / T / N = −1.029 / −0.156 / +0.411 km.
+- The relative velocity lies mostly along each object's in-track axis (direction cosine 0.94).
+
+| Per-object sigma R / T / N (km) | Encounter-plane sigmas (km) | Pc |
+|---|---|---|
+| 0.707 / 0.707 / 0.707 (= isotropic 1 km) | 1.000 × 1.000 | 2.7e-05 |
+| 1.0 / 0.1 / 0.1 | 0.141 × 1.414 | 1.5e-06 |
+| 0.1 / 1.0 / 0.1 | 0.142 × 0.496 | 1.8e-15 |
+| 0.1 / 0.1 / 1.0 | 0.141 × 1.332 | 8.3e-16 |
+| 0.2 / 2.0 / 0.2 | 0.284 × 0.991 | 2.2e-07 |
+
+An in-track sigma of 1 km barely spreads this encounter: in-track errors move each object mostly along the line of flight, which the encounter plane removes. A radial sigma of 1 km points along the miss vector, so it gives a Pc almost a billion times larger (8.5e8). The cross-track case is small for a different reason: its spread is mostly perpendicular to the miss. An isotropic assumption hides all of this. These rows are assumptions, not estimates of the real errors.
 

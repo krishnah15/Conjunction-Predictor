@@ -64,6 +64,7 @@ Useful options for `run`:
 | `--min-rel-speed` | 0.05 | Ignore co-orbiting pairs slower than this (km/s); they are counted in the stats |
 | `--max-epoch-age-days` | 30 | Drop objects whose elements are older than this |
 | `--pc` | off | Add an **illustrative** collision probability (assumed 1 km sigma, 10 m radius) |
+| `--sigma-rtn-km R T N` | none | With `--pc`: assume this radial / in-track / cross-track uncertainty (km) for each object instead, and integrate Foster's 2D Pc |
 | `--workers` | 1 | Worker processes; worth it for large catalogs |
 
 Run `conjunction run --help` for all options. The CSV columns include the pair, TCA (UTC), miss distance, relative speed, the RTN components of the miss vector, both altitudes and both element-set ages.
@@ -116,13 +117,13 @@ A pre-check that proves when a candidate cannot come within the threshold cut th
 ## Limitations
 
 - **Orbit accuracy:** public GP elements with SGP4 are accurate to roughly kilometres, and accuracy degrades as elements age. Manoeuvres after the element epoch are unknown.
-- **The collision probability is illustrative.** GP data has no covariance, so `--pc` assumes an isotropic uncertainty, and the result changes by orders of magnitude with that assumption.
+- **The collision probability is illustrative.** GP data has no covariance, so `--pc` assumes the uncertainty: isotropic by default, or per-axis RTN sigmas with `--sigma-rtn-km`. The result changes by orders of magnitude with that assumption, including which axis carries the error.
 - **Catalog coverage:** the catalog is CelesTrak's active satellites plus four debris groups, not the full public catalog.
 - **Speed bound:** the 20 km/s relative-speed bound covers realistic encounters (the fastest SOCRATES conjunction of the week was 17.0 km/s), but it is not a strict physical limit.
 
 ## Future work
 
-- Realistic covariance and Foster-style 2D Pc.
+- Real covariance (for example from CDMs) for the Foster Pc, in place of assumed sigmas.
 - The full catalog via Space-Track.
 - GPU propagation and neighbour search.
 - A web globe of live conjunctions.

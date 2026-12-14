@@ -45,7 +45,9 @@ from conjunction.probability import (
     DEFAULT_HBR_KM,
     DEFAULT_SIGMA_KM,
     PC_DISCLAIMER,
+    PC_RTN_DISCLAIMER,
     PcParams,
+    RtnSigma,
 )
 from conjunction.screening import ScreenParams
 from conjunction.timegrid import TimeGrid
@@ -97,6 +99,13 @@ def _finite_float(text: str) -> float:
     return value
 
 
+def _finite_positive_float(text: str) -> float:
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"must be finite and > 0, got {text}")
+    return value
+
+
 def _non_negative_float(text: str) -> float:
     value = float(text)
     if value < 0:
@@ -143,16 +152,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--pc", action="store_true",
-        help="add an ILLUSTRATIVE collision probability (pc column). It assumes an isotropic "
-        "2D Gaussian with combined sigma --sigma-km and hard-body radius --hbr-m; GP data has "
-        "no covariance, so this is not an operational Pc. See docs/ALGORITHM.md",
+        help="add an ILLUSTRATIVE collision probability (pc column). By default it assumes "
+        "an isotropic 2D Gaussian with combined sigma --sigma-km; with --sigma-rtn-km it uses "
+        "anisotropic per-object RTN sigmas and Foster's 2D integral. Hard-body radius --hbr-m. "
+        "GP data has no covariance, so the sigmas are assumptions and this is not an "
+        "operational Pc. See docs/ALGORITHM.md",
     )
     run.add_argument(
-        "--sigma-km", type=_positive_float, default=DEFAULT_SIGMA_KM,
-        help="Pc: assumed combined isotropic 1-sigma position uncertainty, km (default: %(default)g)",
+        "--sigma-km", type=_finite_positive_float, default=None,
+        help=f"Pc: assumed combined isotropic 1-sigma position uncertainty, km "
+        f"(default: {DEFAULT_SIGMA_KM:g})",
     )
     run.add_argument(
-        "--hbr-m", type=_positive_float, default=DEFAULT_HBR_KM * 1000.0,
+        "--sigma-rtn-km", type=_finite_positive_float, nargs=3, metavar=("R", "T", "N"),
+        default=None,
+        help="Pc: assumed 1-sigma position uncertainty of EACH object in its own radial, "
+        "in-track and cross-track directions, km. Uses the anisotropic Foster Pc instead "
+        "of --sigma-km. No default: choose values for your data",
+    )
+    run.add_argument(
+        "--hbr-m", type=_finite_positive_float, default=DEFAULT_HBR_KM * 1000.0,
         help="Pc: assumed combined hard-body radius, metres (default: %(default)g)",
     )
     run.add_argument("--out", type=Path, default=Path("outputs/events.csv"), help="events CSV path")
@@ -272,6 +291,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.group and not args.csv:
         print("error: give at least one --group or --csv", file=sys.stderr)
         return 2
+    if not args.pc and (args.sigma_km is not None or args.sigma_rtn_km is not None):
+        print("error: --sigma-km and --sigma-rtn-km need --pc", file=sys.stderr)
+        return 2
+    if args.sigma_km is not None and args.sigma_rtn_km is not None:
+        print("error: give either --sigma-km (isotropic) or --sigma-rtn-km (RTN), not both",
+              file=sys.stderr)
+        return 2
     start = args.start or datetime.now(timezone.utc).replace(microsecond=0)
     df, satrecs = _load_inputs(args)
     df, satrecs = _apply_epoch_filter(df, satrecs, start, args.max_epoch_age_days)
@@ -289,12 +315,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"screening radius {params.screening_radius_km:.2f} km"
     )
 
-    pc_params = PcParams(sigma_km=args.sigma_km, hbr_km=args.hbr_m / 1000.0) if args.pc else None
-    if pc_params is not None:
-        print(
-            f"Pc: sigma {pc_params.sigma_km:g} km, hard-body radius {args.hbr_m:g} m. "
-            f"{PC_DISCLAIMER}"
-        )
+    pc_params = None
+    if args.pc:
+        if args.sigma_rtn_km is not None:
+            sigma_rtn = RtnSigma(*args.sigma_rtn_km)
+            pc_params = PcParams(hbr_km=args.hbr_m / 1000.0, sigma_rtn=sigma_rtn)
+            print(
+                f"Pc: per-object RTN sigma {sigma_rtn.radial_km:g} / {sigma_rtn.intrack_km:g} / "
+                f"{sigma_rtn.crosstrack_km:g} km, hard-body radius {args.hbr_m:g} m. "
+                f"{PC_RTN_DISCLAIMER}"
+            )
+        else:
+            sigma_km = DEFAULT_SIGMA_KM if args.sigma_km is None else args.sigma_km
+            pc_params = PcParams(sigma_km=sigma_km, hbr_km=args.hbr_m / 1000.0)
+            print(
+                f"Pc: sigma {pc_params.sigma_km:g} km, hard-body radius {args.hbr_m:g} m. "
+                f"{PC_DISCLAIMER}"
+            )
 
     events, stats = run_screening(
         satrecs, df, grid, params,

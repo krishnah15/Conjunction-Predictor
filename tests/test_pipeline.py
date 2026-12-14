@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 from conjunction import cli
 from conjunction.catalog import build_satrecs, load_catalog
 from conjunction.pipeline import CSV_COLUMNS, run_screening, write_events_csv
-from conjunction.probability import PcParams, pc_isotropic
+from conjunction.probability import PcParams, RtnSigma, pc_isotropic
 from conjunction.screening import ScreenParams
 from conjunction.timegrid import TimeGrid
 
@@ -186,3 +187,81 @@ def test_cli_pc_column(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
         assert pc == pytest.approx(pc_isotropic(miss, 50.0, 0.1), rel=1e-12, abs=1e-300)
     text = capsys.readouterr().out
     assert "ILLUSTRATIVE ONLY" in text and "PC (illus.)" in text
+
+
+def test_rtn_pc_params(catalog, grid, params, run_default) -> None:
+    df, sats = catalog
+    base, _ = run_default
+    # Equal per-object RTN sigmas s reduce to the isotropic Pc with sigma s * sqrt(2).
+    s = 50.0 / math.sqrt(2.0)
+    iso_rtn, _ = run_screening(
+        sats, df, grid, params, pc_params=PcParams(hbr_km=0.1, sigma_rtn=RtnSigma(s, s, s))
+    )
+    # Not exact: the Foster path uses the miss projected onto the encounter plane,
+    # which drops the up-to-3 m along-velocity part left by the 1 ms TCA tolerance
+    # (measured: Pc differs by at most 2e-7 relative on both fixtures, 10 and 20 s steps).
+    for a, b in zip(iso_rtn, base, strict=True):
+        assert a.pc == pytest.approx(pc_isotropic(a.miss_km, 50.0, 0.1), rel=1e-7, abs=1e-300)
+        assert replace(a, pc=None) == b
+    # Anisotropic sigmas change Pc (and nothing else).
+    aniso, _ = run_screening(
+        sats, df, grid, params,
+        pc_params=PcParams(hbr_km=0.1, sigma_rtn=RtnSigma(5.0, 80.0, 20.0)),
+    )
+    assert all(0.0 <= e.pc <= 1.0 for e in aniso)
+    assert any(e.pc > 0 for e in aniso)
+    assert any(
+        e.pc != pytest.approx(f.pc, rel=0.01) for e, f in zip(aniso, iso_rtn, strict=True)
+    )
+    for a, b in zip(aniso, base, strict=True):
+        assert replace(a, pc=None) == b
+
+
+def test_cli_sigma_rtn(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "events.csv"
+    s = 50.0 / math.sqrt(2.0)
+    code = cli.main([
+        "run", "--csv", str(FIXTURE), "--start", "2026-12-11T00:00:00Z", "--hours", "2",
+        "--threshold", "200", "--pc", "--sigma-rtn-km", str(s), str(s), str(s),
+        "--hbr-m", "100", "--out", str(out),
+    ])
+    assert code == 0
+    df = pd.read_csv(out)
+    assert df["pc"].notna().all()
+    for miss, pc in zip(df["miss_km"], df["pc"]):  # tolerance: see test_rtn_pc_params
+        assert pc == pytest.approx(pc_isotropic(miss, 50.0, 0.1), rel=1e-7, abs=1e-300)
+    text = capsys.readouterr().out
+    assert "Foster 2D Pc" in text and "ILLUSTRATIVE ONLY" in text and "per-object RTN sigma" in text
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--sigma-rtn-km", "1", "1", "1"],  # needs --pc
+        ["--sigma-km", "1"],  # needs --pc
+        ["--pc", "--sigma-km", "1", "--sigma-rtn-km", "1", "1", "1"],  # one model only
+    ],
+)
+def test_cli_sigma_option_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    code = cli.main(["run", "--csv", str(FIXTURE), "--out", str(tmp_path / "e.csv"), *extra])
+    assert code == 2
+    assert "error:" in capsys.readouterr().err
+    assert not (tmp_path / "e.csv").exists()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--pc", "--sigma-rtn-km", "1", "1"],
+        ["--pc", "--sigma-rtn-km", "1", "inf", "1"],
+        ["--pc", "--sigma-rtn-km", "1", "0", "1"],
+        ["--pc", "--sigma-km", "nan"],
+        ["--pc", "--hbr-m", "inf"],
+    ],
+)
+def test_cli_sigma_bad_values(tmp_path: Path, extra: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--csv", str(FIXTURE), "--out", str(tmp_path / "e.csv"), *extra])
+    assert exc.value.code == 2
