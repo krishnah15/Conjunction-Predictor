@@ -68,6 +68,14 @@ Useful options for `run`:
 
 Run `conjunction run --help` for all options. The CSV columns include the pair, TCA (UTC), miss distance, relative speed, the RTN components of the miss vector, both altitudes and both element-set ages.
 
+**Manoeuvre what-if:** what happens if one object of an event fires a small burn beforehand?
+
+```bash
+conjunction whatif --csv tests/fixtures/debris_300.csv --rank 1 --direction intrack --dv-mps 0.1 --lead-hours 6
+```
+
+This prints the new closest approach and writes `outputs/whatif1.html`, which plots the miss distance against burn size in each direction and against how early the burn happens. For event 1 of the sample, a 0.1 m/s in-track burn six hours early moves the miss from 1.119 km to 2.284 km. The same burn in the radial or cross-track direction changes it by less than 0.09 km. An in-track burn changes the orbital period, so its effect grows steadily with time, so an early burn can be much smaller than a late one. The burn is modelled as a two-body + J2 correction on top of SGP4 ([docs/ALGORITHM.md](docs/ALGORITHM.md)). It is illustrative, like the Pc.
+
 ## How it works
 
 ```mermaid
@@ -118,7 +126,6 @@ A pre-check that proves when a candidate cannot come within the threshold cut th
 - The full catalog via Space-Track.
 - GPU propagation and neighbour search.
 - A web globe of live conjunctions.
-- A manoeuvre what-if tool.
 
 ## Credits and licence
 

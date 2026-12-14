@@ -14,6 +14,7 @@ plotted minimum separation equals the event's miss distance.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from html import escape as html_escape
@@ -32,6 +33,7 @@ SAMPLE_STEP_S = 1.0
 # Orange is below 3:1 contrast on white, so both markers carry visible text labels.
 COLOR_A = "#257de0"
 COLOR_B = "#f47230"
+COLOR_C = "#00b894"  # palette slot 3 (aqua), for a third series
 TEXT_PRIMARY = "#191919"
 TEXT_SECONDARY = "#666666"
 GRID_COLOR = "#e5e5e5"
@@ -314,6 +316,152 @@ def figure_page(fig, title: str) -> str:
 </body>
 </html>
 """
+
+
+# ------------------------------------------------------------ manoeuvre what-if
+
+#: Burn direction -> (label, colour, dash). Palette slots 1-3 in fixed order; the
+#: dash and a direct label carry identity too (slots 2 and 3 are below 3:1 contrast).
+DIRECTION_STYLE = {
+    "radial": ("Radial", COLOR_A, "solid"),
+    "intrack": ("In-track", COLOR_B, "dash"),
+    "crosstrack": ("Cross-track", COLOR_C, "dot"),
+}
+
+
+def describe_burn(dv_rtn_mps: Sequence[float]) -> str:
+    """Human-readable burn, e.g. ``+0.100 m/s in-track``."""
+    parts = [
+        f"{v:+.3f} m/s {DIRECTION_STYLE[d][0].lower()}"
+        for d, v in zip(("radial", "intrack", "crosstrack"), dv_rtn_mps)
+        if v != 0.0
+    ]
+    return ", ".join(parts) if parts else "no burn"
+
+
+def _spread_labels(y: Sequence[float], min_gap: float) -> list[float]:
+    """Label heights near ``y`` that are at least ``min_gap`` apart (order kept)."""
+    order = sorted(range(len(y)), key=lambda k: y[k])
+    out = list(map(float, y))
+    for a, b in itertools.pairwise(order):
+        out[b] = max(out[b], out[a] + min_gap)
+    return out
+
+
+def build_whatif_figure(event: Encounter, burner_label: str, chosen, sweep, threshold_km: float):
+    """Plotly figure for a manoeuvre what-if.
+
+    Args:
+        event: The nominal event.
+        burner_label: ``"NAME (NORAD)"`` of the object that burns.
+        chosen: ``maneuver.WhatIfResult`` of the requested burn.
+        sweep: ``maneuver.WhatIfSweep`` for the two panels.
+        threshold_km: Screening threshold, drawn as a reference line.
+    """
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    label_a = f"{event.name_a} ({event.norad_a})"
+    label_b = f"{event.name_b} ({event.norad_b})"
+    lead_h = sweep.lead_for_dv_sweep_s / 3600.0
+    burn = describe_burn(sweep.dv_lead_sweep_mps)
+    fig = make_subplots(
+        rows=1, cols=2, horizontal_spacing=0.09,
+        subplot_titles=(
+            f"Miss distance vs burn size (burn {lead_h:g} h before TCA)",
+            f"Miss distance vs burn time ({burn})",
+        ),
+    )
+    hover = "%{x:+.2f} m/s → miss %{y:.3f} km<extra>%{fullData.name}</extra>"
+    label_y = _spread_labels(
+        [float(sweep.miss_by_direction_km[d][-1]) for d in DIRECTION_STYLE],
+        min_gap=0.07 * max(float(np.nanmax(v)) for v in sweep.miss_by_direction_km.values()),
+    )
+    for k, (direction, (name, color, dash)) in enumerate(DIRECTION_STYLE.items()):
+        y = sweep.miss_by_direction_km[direction]
+        fig.add_trace(
+            go.Scatter(
+                x=sweep.dv_mps, y=y, mode="lines+markers", name=f"{name} burn",
+                line={"color": color, "width": 2, "dash": dash},
+                marker={"color": color, "size": 6, "line": {"color": "#ffffff", "width": 1}},
+                hovertemplate=hover,
+            ),
+            row=1, col=1,
+        )
+        fig.add_annotation(  # direct label at the right end of each curve
+            x=float(sweep.dv_mps[-1]), y=label_y[k], text=name, showarrow=False,
+            xanchor="left", xshift=8, font={"color": TEXT_PRIMARY, "size": 11},
+            row=1, col=1,
+        )
+
+    pure = [d for d, v in zip(DIRECTION_STYLE, sweep.dv_lead_sweep_mps) if v != 0.0]
+    lead_color = DIRECTION_STYLE[pure[0]][1] if len(pure) == 1 else SEPARATION_COLOR
+    lead_dash = DIRECTION_STYLE[pure[0]][2] if len(pure) == 1 else "solid"
+    fig.add_trace(
+        go.Scatter(
+            x=sweep.lead_h, y=sweep.miss_by_lead_km, mode="lines+markers", name=burn,
+            line={"color": lead_color, "width": 2, "dash": lead_dash},
+            marker={"color": lead_color, "size": 6, "line": {"color": "#ffffff", "width": 1}},
+            showlegend=False,
+            hovertemplate="burn %{x:.1f} h before TCA → miss %{y:.3f} km<extra></extra>",
+        ),
+        row=1, col=2,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[chosen.lead_s / 3600.0], y=[chosen.miss_km], mode="markers+text",
+            marker={"color": TEXT_PRIMARY, "size": 9, "symbol": "diamond",
+                    "line": {"color": "#ffffff", "width": 2}},
+            text=[f"requested: {chosen.miss_km:.3f} km"], textposition="top left",
+            textfont={"color": TEXT_PRIMARY, "size": 11},
+            showlegend=False,
+            hovertemplate="requested burn<br>miss %{y:.3f} km<extra></extra>",
+        ),
+        row=1, col=2,
+    )
+    threshold_line = {"color": TEXT_SECONDARY, "width": 1, "dash": "dash"}
+    fig.add_hline(
+        y=threshold_km, row=1, col=1, line=threshold_line,
+        annotation_text=f"{threshold_km:g} km threshold", annotation_position="top left",
+        annotation_font={"color": TEXT_SECONDARY, "size": 10},
+    )
+    fig.add_hline(y=threshold_km, row=1, col=2, line=threshold_line)
+
+    axis = {
+        "gridcolor": GRID_COLOR, "zeroline": False, "color": TEXT_SECONDARY,
+        "title_font": {"color": TEXT_SECONDARY},
+    }
+    fig.update_xaxes(title_text="Burn Δv (m/s, signed)", row=1, col=1, **axis)
+    fig.update_xaxes(title_text="Burn time before TCA (hours)", row=1, col=2, **axis)
+    fig.update_yaxes(title_text="New miss distance (km)", rangemode="tozero", **axis)
+    shift = f"TCA {chosen.tca_shift_s:+.3f} s"
+    fig.update_layout(
+        title={
+            "text": (
+                f"What if {burner_label} manoeuvres? {label_a} × {label_b}<br><sup>"
+                f"nominal miss {event.miss_km:.3f} km · requested burn "
+                f"{describe_burn(chosen.dv_rtn_mps)}, {chosen.lead_s / 3600.0:g} h before TCA "
+                f"→ miss {chosen.miss_km:.3f} km ({shift}) · ILLUSTRATIVE: SGP4 + two-body/J2 "
+                "burn offset, not for operational use</sup>"
+            ),
+            "font": {"color": TEXT_PRIMARY},
+        },
+        paper_bgcolor="#ffffff", plot_bgcolor="#ffffff",
+        font={"color": TEXT_PRIMARY, "family": FONT_FAMILY},
+        legend={"orientation": "h", "y": -0.16, "x": 0.0},
+        margin={"l": 60, "r": 90, "t": 100, "b": 70},
+        height=560,
+        hovermode="closest",
+    )
+    return fig
+
+
+def write_figure(fig, title: str, out_path: Path | str) -> Path:
+    """Write ``fig`` as a self-contained HTML page (see ``figure_page``)."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(figure_page(fig, title), encoding="utf-8")
+    return out
 
 
 # ------------------------------------------------------------ events CSV -> plot

@@ -151,3 +151,29 @@ def test_cli_plot_errors(run, tmp_path: Path, capsys) -> None:
                      str(DEBRIS)]) == 2
     err = capsys.readouterr().err
     assert "--group and/or --csv" in err and "no event_id 9999" in err and "not found" in err
+
+
+def test_cli_whatif_writes_plot(tmp_path: Path, capsys) -> None:
+    """``whatif`` writes the two-panel what-if page (small sweep to keep the test quick)."""
+    df, sats = build_satrecs(load_catalog([DEBRIS]))
+    keep = df["NORAD_CAT_ID"].isin([34613, 36453]).to_numpy()
+    df = df[keep].reset_index(drop=True)
+    sats = [s for s, k in zip(sats, keep) if k]
+    tca = datetime(2026, 12, 12, 5, 59, tzinfo=timezone.utc)
+    grid = TimeGrid.from_horizon(tca.replace(minute=49), 1200.0, 10.0)
+    events, _ = run_screening(sats, df, grid, ScreenParams(threshold_km=5.0, step_s=10.0))
+    csv = tmp_path / "events.csv"
+    write_events_csv(events, csv)
+    out = tmp_path / "w.html"
+    code = cli.main([
+        "whatif", "--events", str(csv), "--csv", str(DEBRIS), "--out", str(out),
+        "--max-dv-mps", "0.2", "--max-lead-hours", "2",
+    ])
+    assert code == 0 and f"Wrote {out}" in capsys.readouterr().out
+    html = out.read_text(encoding="utf-8")
+    assert FONT_LINKS in html and "<script src=" not in html
+    for text in ("What if COSMOS 2251 DEB (34613) manoeuvres?", "ILLUSTRATIVE",
+                 "In-track", "Cross-track", "Radial", "5 km threshold"):
+        assert text in html
+    fig_json = html[html.rindex("var fig ="):]
+    assert "new text" not in fig_json  # no unlabelled default annotation

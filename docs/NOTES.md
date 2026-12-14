@@ -261,3 +261,13 @@ All measurements are in `docs/BENCHMARKS.md`, with raw output under `outputs/ben
   - **Checked in the browser pane:** the page loads once. The Montserrat variable face (100–900) loads, and the title, legend, axes and 3D labels render in it.
   - **Simulated offline** (font URLs pointed at a closed local port, so the request failed in 8 ms): the plot drew in Arial.
   - **Limitation:** a font request that hangs rather than fails (for example behind a captive portal) blocks the page like any page with a render-blocking stylesheet, until the browser gives up on it.
+
+## Phase 12: manoeuvre what-if (recorded 2026-12-13, at the user's request)
+
+- **API check (scipy 1.17.1):** `solve_ivp(method="DOP853", dense_output=True)` returns `sol.sol`, an `OdeSolution` callable at any time in the span, which evaluates the offset at the search samples and inside the minimizer. `atol` accepts a per-component array: the reference state uses 1e-6 km, the offset 1e-9 km.
+- **Design:** the burn is a two-body + J2 offset added to SGP4 (see `docs/ALGORITHM.md` Section 11). It was chosen over re-fitting elements, which would be needed to stay inside SGP4, and over plain CW (circular orbits only). Plain CW is used as the test oracle instead.
+- **Measured speed:** one what-if takes about 60 ms on average. The default plot sweep (3 directions × 21 burn sizes, plus 25 lead times) took 5.2 s on the fixture event.
+- **Plot:** palette slots 1 to 3 (blue, orange, aqua) for radial, in-track and cross-track, validated with the dataviz script. Worst adjacent pair: colour-blind ΔE 12.6, normal-vision ΔE 28.1. Orange and aqua are below 3:1 contrast on white, so each curve also has a dash pattern and a direct label (nudged apart when the ends are close), plus the legend.
+- **Fixed after looking at the plot:** `add_hline(annotation_text=None)` on the second panel drew Plotly's default "new text" label, and the radial and cross-track end labels overlapped.
+- **Browser pane loading (environment, not the page):** pages served on `localhost:8765` sometimes stalled for about 19 s and then arrived truncated, ending with `ERR_CONNECTION_RESET`; the pane then retried, which looks like a reload loop. `curl` showed the same: `event1.html` via `localhost` took 19.0 s and arrived 3,749 bytes short, while `127.0.0.1` returned the full file in 0.09 s. Opening `http://127.0.0.1:8765/...` loads the plots reliably. The Phase 10 "reload loop" blamed on `Plotly.redraw` may have had this same cause; the delayed first draw used since then works either way, so nothing was changed.
+

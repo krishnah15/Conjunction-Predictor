@@ -5,6 +5,7 @@ Subcommands:
     run       Screen a catalog for conjunctions and write an events CSV.
     plot      Interactive HTML plot of one event from an events CSV.
     plot-all  HTML plots of the top events of an events CSV.
+    whatif    Manoeuvre what-if: how one small burn changes an event (illustrative).
 """
 
 from __future__ import annotations
@@ -12,9 +13,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import logging
+import math
 import sys
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -26,7 +28,19 @@ from conjunction.catalog import (
     fetch_group,
     load_catalog,
 )
-from conjunction.pipeline import run_screening, summary_table, write_events_csv
+from conjunction.maneuver import (
+    DIRECTIONS,
+    WHATIF_DISCLAIMER,
+    sweep,
+    unit_burn_mps,
+    what_if,
+)
+from conjunction.pipeline import (
+    format_utc,
+    run_screening,
+    summary_table,
+    write_events_csv,
+)
 from conjunction.probability import (
     DEFAULT_HBR_KM,
     DEFAULT_SIGMA_KM,
@@ -35,7 +49,15 @@ from conjunction.probability import (
 )
 from conjunction.screening import ScreenParams
 from conjunction.timegrid import TimeGrid
-from conjunction.viz import DEFAULT_WINDOW_S, event_from_row, plot_event
+from conjunction.viz import (
+    DEFAULT_WINDOW_S,
+    ReconstructedEvent,
+    build_whatif_figure,
+    describe_burn,
+    event_from_row,
+    plot_event,
+    write_figure,
+)
 
 logger = logging.getLogger("conjunction")
 
@@ -65,6 +87,13 @@ def _positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be >= 1, got {text}")
+    return value
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text}")
     return value
 
 
@@ -143,10 +172,55 @@ def build_parser() -> argparse.ArgumentParser:
     _add_plot_source_args(plot_all)
     plot_all.add_argument("--top", type=_positive_int, default=10, help="number of events")
     plot_all.add_argument("--outdir", type=Path, default=Path("outputs/plots"))
+
+    whatif = sub.add_parser(
+        "whatif",
+        help="manoeuvre what-if: how one small burn changes an event (ILLUSTRATIVE)",
+        description="One object of an event fires an instantaneous burn before TCA; prints the "
+        "new closest approach and writes an HTML plot of miss distance vs burn size and burn "
+        "time. The burn is modelled as a two-body + J2 offset on the SGP4 trajectory "
+        "(docs/ALGORITHM.md). Illustrative only: not for real collision avoidance.",
+    )
+    _add_plot_source_args(
+        whatif, window_help="search the new TCA within nominal TCA +/- this many seconds"
+    )
+    whatif.add_argument("--rank", type=_positive_int, default=1, help="event_id (rank) to use")
+    whatif.add_argument(
+        "--burner", choices=("a", "b"), default="a",
+        help="object that burns: a (smaller NORAD ID) or b (default: a)",
+    )
+    whatif.add_argument(
+        "--direction", choices=DIRECTIONS, default="intrack",
+        help="burn direction in the burner's RTN frame (default: intrack)",
+    )
+    whatif.add_argument(
+        "--dv-mps", type=_finite_float, default=0.1,
+        help="burn size in m/s, signed (default: %(default)g)",
+    )
+    whatif.add_argument(
+        "--lead-hours", type=_non_negative_float, default=6.0,
+        help="burn this many hours before the nominal TCA (default: %(default)g)",
+    )
+    whatif.add_argument(
+        "--threshold", type=_positive_float, default=5.0,
+        help="screening threshold drawn on the plot, km (default: %(default)g)",
+    )
+    whatif.add_argument(
+        "--max-dv-mps", type=_positive_float, default=1.0,
+        help="plot: burn sizes from -this to +this m/s (default: %(default)g)",
+    )
+    whatif.add_argument(
+        "--max-lead-hours", type=_positive_float, default=24.0,
+        help="plot: burn times from 0 to this many hours before TCA (default: %(default)g)",
+    )
+    whatif.add_argument("--out", type=Path, default=None, help="HTML path (default: outputs/whatif<rank>.html)")
+    whatif.add_argument("--no-plot", action="store_true", help="print the result only")
     return parser
 
 
-def _add_plot_source_args(p: argparse.ArgumentParser) -> None:
+def _add_plot_source_args(
+    p: argparse.ArgumentParser, window_help: str = "plot TCA +/- this many seconds (sampled every 1 s)"
+) -> None:
     p.add_argument("--events", type=Path, default=Path("outputs/events.csv"), help="events CSV")
     src = p.add_argument_group("catalog source: the same --group/--csv as the run")
     src.add_argument("--group", action="append", default=[], help="CelesTrak group (repeatable)")
@@ -157,10 +231,7 @@ def _add_plot_source_args(p: argparse.ArgumentParser) -> None:
         help="re-download cached groups older than this (default: always reuse the cache, "
         "so the plot uses the element sets the run used)",
     )
-    p.add_argument(
-        "--window", type=_positive_float, default=DEFAULT_WINDOW_S,
-        help="plot TCA +/- this many seconds (sampled every 1 s)",
-    )
+    p.add_argument("--window", type=_positive_float, default=DEFAULT_WINDOW_S, help=window_help)
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -241,36 +312,50 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _satrecs_for_rows(args: argparse.Namespace, rows: pd.DataFrame) -> dict | None:
+    """Satrec per NORAD ID for the objects of ``rows``, from the run's catalog source."""
+    if not args.group and not args.csv:
+        print("error: give the run's catalog source: --group and/or --csv", file=sys.stderr)
+        return None
+    paths = [fetch_group(g, args.cache_dir, args.max_age_hours) for g in args.group]
+    df = load_catalog(paths + list(args.csv))
+    needed = set(rows["norad_a"].astype(int)) | set(rows["norad_b"].astype(int))
+    df, satrecs = build_satrecs(df[df["NORAD_CAT_ID"].isin(needed)].reset_index(drop=True))
+    return {int(n): s for n, s in zip(df["NORAD_CAT_ID"], satrecs)}
+
+
+def _reconstruct(row: pd.Series, by_norad: dict) -> ReconstructedEvent | None:
+    """Rebuild one event; prints an error (returns None) or a mismatch warning."""
+    try:
+        rec = event_from_row(row, by_norad)
+    except KeyError as exc:
+        print(f"error: event {row['event_id']}: {exc.args[0]}", file=sys.stderr)
+        return None
+    if not rec.matches_run:
+        print(
+            f"warning: event {row['event_id']}: separation at the CSV's TCA is "
+            f"{rec.sep_at_tca_km:.3f} km but the CSV says {rec.event.miss_km:.3f} km; "
+            "the catalog's element sets are probably not the ones the run used",
+            file=sys.stderr,
+        )
+    return rec
+
+
 def _plot_events(args: argparse.Namespace, rows: pd.DataFrame, out_paths: list[Path]) -> int:
     """Reconstruct ``rows`` of an events CSV from the catalog and write one HTML each."""
     if importlib.util.find_spec("plotly") is None:  # optional extra
         print('error: plotting needs plotly: pip install -e ".[viz]"', file=sys.stderr)
         return 2
-    if not args.group and not args.csv:
-        print("error: give the run's catalog source: --group and/or --csv", file=sys.stderr)
+    by_norad = _satrecs_for_rows(args, rows)
+    if by_norad is None:
         return 2
-
-    paths = [fetch_group(g, args.cache_dir, args.max_age_hours) for g in args.group]
-    df = load_catalog(paths + list(args.csv))
-    needed = set(rows["norad_a"].astype(int)) | set(rows["norad_b"].astype(int))
-    df, satrecs = build_satrecs(df[df["NORAD_CAT_ID"].isin(needed)].reset_index(drop=True))
-    by_norad = {int(n): s for n, s in zip(df["NORAD_CAT_ID"], satrecs)}
 
     code = 0
     for (_, row), out in zip(rows.iterrows(), out_paths):
-        try:
-            rec = event_from_row(row, by_norad)
-        except KeyError as exc:
-            print(f"error: event {row['event_id']}: {exc.args[0]}", file=sys.stderr)
+        rec = _reconstruct(row, by_norad)
+        if rec is None:
             code = 1
             continue
-        if not rec.matches_run:
-            print(
-                f"warning: event {row['event_id']}: separation at the CSV's TCA is "
-                f"{rec.sep_at_tca_km:.3f} km but the CSV says {rec.event.miss_km:.3f} km; "
-                "the catalog's element sets are probably not the ones the run used",
-                file=sys.stderr,
-            )
         path = plot_event(rec.event, rec.grid, rec.satrecs, args.window, out)
         ev = rec.event
         print(
@@ -289,12 +374,8 @@ def _read_events(path: Path) -> pd.DataFrame | None:
 
 def cmd_plot(args: argparse.Namespace) -> int:
     """Plot one event (by rank) from an events CSV."""
-    events = _read_events(args.events)
-    if events is None:
-        return 2
-    rows = events[events["event_id"] == args.rank]
-    if rows.empty:
-        print(f"error: no event_id {args.rank} in {args.events} ({len(events)} events)", file=sys.stderr)
+    rows = _event_row(args)
+    if rows is None:
         return 2
     out = args.out or Path("outputs") / f"event{args.rank}.html"
     return _plot_events(args, rows, [out])
@@ -310,13 +391,80 @@ def cmd_plot_all(args: argparse.Namespace) -> int:
     return _plot_events(args, rows, outs)
 
 
+def _event_row(args: argparse.Namespace) -> pd.DataFrame | None:
+    """The one-row frame for ``--rank`` from ``--events``, or None after printing an error."""
+    events = _read_events(args.events)
+    if events is None:
+        return None
+    rows = events[events["event_id"] == args.rank]
+    if rows.empty:
+        print(f"error: no event_id {args.rank} in {args.events} ({len(events)} events)", file=sys.stderr)
+        return None
+    return rows
+
+
+def cmd_whatif(args: argparse.Namespace) -> int:
+    """Manoeuvre what-if for one event: print the new closest approach, plot the sweeps."""
+    rows = _event_row(args)
+    if rows is None:
+        return 2
+    by_norad = _satrecs_for_rows(args, rows)
+    if by_norad is None:
+        return 2
+    rec = _reconstruct(rows.iloc[0], by_norad)
+    if rec is None:
+        return 1
+    ev = rec.event
+    sat_a, sat_b = rec.satrecs
+    dv = unit_burn_mps(args.direction, args.dv_mps)
+    lead_s = args.lead_hours * 3600.0
+    res = what_if(sat_a, sat_b, ev.tca_utc, dv, lead_s, args.burner, args.window)
+
+    label_a = f"{ev.name_a} ({ev.norad_a})"
+    label_b = f"{ev.name_b} ({ev.norad_b})"
+    burner_label = label_a if args.burner == "a" else label_b
+    burn_time = ev.tca_utc - timedelta(seconds=lead_s)
+    print(f"Event {args.rank}: {label_a} x {label_b}")
+    print(f"  nominal: TCA {format_utc(ev.tca_utc)}, miss {ev.miss_km:.3f} km")
+    print(f"  burn:    {burner_label}, {describe_burn(dv)}, {args.lead_hours:g} h before TCA "
+          f"({format_utc(burn_time)})")
+    print(f"  result:  TCA {format_utc(res.tca_utc)} ({res.tca_shift_s:+.3f} s), "
+          f"miss {res.miss_km:.3f} km ({res.miss_km - ev.miss_km:+.3f} km)")
+    print(f"           B relative to A (A's RTN): radial {res.radial_km:+.3f}, "
+          f"in-track {res.intrack_km:+.3f}, cross-track {res.crosstrack_km:+.3f} km")
+    if res.at_window_edge:
+        print(f"warning: the closest approach is on the edge of the +/-{args.window:g} s search "
+              "window; the true one lies outside it, so the miss shown is an upper bound. "
+              "Increase --window.", file=sys.stderr)
+    print(WHATIF_DISCLAIMER)
+
+    if args.no_plot:
+        return 0
+    if importlib.util.find_spec("plotly") is None:
+        print('note: no plot written; plotting needs plotly: pip install -e ".[viz]"')
+        return 0
+    sw = sweep(sat_a, sat_b, ev.tca_utc, args.burner, lead_s, dv,
+               max_dv_mps=args.max_dv_mps, max_lead_h=args.max_lead_hours, window_s=args.window)
+    if sw.any_at_window_edge:
+        print("warning: some plotted burns move the closest approach outside the search window; "
+              "those points are upper bounds. Increase --window.", file=sys.stderr)
+    fig = build_whatif_figure(ev, burner_label, res, sw, args.threshold)
+    out = args.out or Path("outputs") / f"whatif{args.rank}.html"
+    path = write_figure(fig, f"What-if: {label_a} x {label_b}", out)
+    print(f"Wrote {path}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``conjunction`` command."""
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s"
     )
-    handlers = {"fetch": cmd_fetch, "run": cmd_run, "plot": cmd_plot, "plot-all": cmd_plot_all}
+    handlers = {
+        "fetch": cmd_fetch, "run": cmd_run, "plot": cmd_plot, "plot-all": cmd_plot_all,
+        "whatif": cmd_whatif,
+    }
     return handlers[args.command](args)
 
 

@@ -175,3 +175,46 @@ The same encounter spans 25 orders of magnitude depending on an assumption. For 
 - this file.
 
 The events CSV carries no comment line, so it stays a plain CSV for pandas and the plots. Its `pc` column is blank unless `--pc` is given.
+
+## 11. Manoeuvre what-if (Phase 12)
+
+> **ILLUSTRATIVE ONLY.** No covariance, an instantaneous burn and a simplified force model. Do not use it for real collision avoidance.
+
+**Question.** One object of an event fires an impulsive burn `dv`, given in its own RTN frame (Section 7) at the burn time `t_b = TCA - lead`. What is the new closest approach? (`src/conjunction/maneuver.py`, `conjunction whatif`)
+
+**Model.** SGP4 propagates mean elements and cannot take an impulse, so the burn is a correction to the SGP4 trajectory:
+
+```
+r_burned(t) = r_sgp4(t) + delta_r(t)
+delta_r'' = a(r_ref + delta_r) - a(r_ref),   delta_r(t_b) = 0,   delta_r'(t_b) = dv
+```
+
+- `r_ref` is integrated from the SGP4 state at `t_b` with two-body gravity plus J2 (`J2 = 1.08262668e-3`), in the same `solve_ivp` call as the offset (DOP853, `rtol = 1e-10`, offset `atol = 1e-9 km`).
+- The offset is integrated directly, not as the difference of two ~7,000 km trajectories, so metre-level offsets keep their precision. A zero burn gives exactly zero offset.
+- Errors of the force model in `r_ref` (drag, higher harmonics, the difference from SGP4's theory) act on both the burned and the unburned path, so they largely cancel in `delta_r`.
+- **Not modelled:** the burn's own duration, the change in drag it causes, and uncertainty.
+
+**New closest approach.** Separation is sampled every 1 s over nominal TCA ± `--window` (default 600 s), and the smallest sample is refined with the same bounded minimizer as Section 6. If the minimum sits on the window edge, the result is flagged (CLI warning): the real approach lies outside, and the miss shown is an upper bound.
+
+**Checks** (`tests/test_maneuver.py`)
+- **Against Clohessy-Wiltshire:** for a circular 7,000 km two-body orbit over 3 orbits, the integrated offset matches the analytic CW solution.
+
+  | Burn | 0.001 m/s | 0.1 m/s | 1 m/s |
+  |---|---|---|---|
+  | Largest gap / largest offset | ≤ 4.0e-6 | ≤ 3.7e-4 | ≤ 3.7e-3 |
+
+  The gap grows with the square of the burn, which is the second-order effect CW leaves out.
+- **Zero burn:** reproduces an independent brute-force SGP4 search (1 µs sampling) of a real event to 3e-7 km.
+- **Burn exactly at TCA:** leaves the miss unchanged.
+- **Hand recomputation:** applying the offset explicitly to the burning object reproduces the result to 1e-9 km for either burner.
+- **Linearity:** doubling a 0.01 m/s burn doubles the offset to within 0.1%.
+- **Mutation tests:** removing the gravity-gradient term (6 tests fail), flipping the in-track axis (2 fail), and moving the wrong object (2 fail) are all detected.
+
+**Example** (event 1 of the debris fixture, COSMOS 2251 DEB 34613 × 36453, nominal miss 1.119 km, object 34613 burning 6 h before TCA):
+
+| Burn | +0.1 m/s radial | +0.1 m/s in-track | +0.1 m/s cross-track |
+|---|---|---|---|
+| New miss (km) | 1.034 | 2.284 | 1.133 |
+
+In-track burns dominate because they change the orbital period. Along-track drift then grows roughly as `3 * dv * t` (CW), about 6.5 km after 6 h for 0.1 m/s. Radial and cross-track burns only cause oscillations with amplitudes of order `dv / n` to `2 dv / n` (0.10 to 0.19 km here: both objects are at 745 km, where `n` is about 1.05e-3 rad/s), and only part of that shows up in the miss distance. For the 0.1 m/s in-track burn, the new miss first exceeds 5 km when the burn is 15 h before TCA (the plot samples lead times hourly).
+
